@@ -15,7 +15,9 @@ and Claude covers changes to the pages themselves.
 
 ## The admin portal
 
-**natalie-eric.website/admin** — username `wedding`, password `venables2026`.
+**natalie-eric.website/admin** — the username and password are not written here on purpose: this file
+is public. The password lives in the Apps Script project (Project Settings → Script properties →
+`ADMIN_PASSWORD`). Use a long one you use nowhere else. Changing it signs everybody out.
 
 A sign-in lasts 12 hours. Six wrong passwords in a row locks the door for 15 minutes.
 
@@ -41,6 +43,11 @@ Each card also has:
 
 New parties are created **closed**. Sending the invitation is what opens them.
 
+**Plus-ones.** A row with no name is invisible to guests. For a plus-one, type something like
+`Guest of Mary` as the first name; the party can then reply for them.
+
+The top of the page counts meals and which parts of the day people are coming to.
+
 ### Email
 Pick a template (invitation, reminder, thank-you) or write your own. The tokens are:
 
@@ -57,6 +64,16 @@ so what you see is exactly what lands in their inbox — real names, real link.
 Select parties with the filter buttons: all, none, not yet invited, invited but no reply,
 missing an email.
 
+The Email tab opens on the invitation. Before anything goes out, the server checks each party and
+skips, with the reason, any that:
+
+- was already invited, or was reminded in the last day (tick *Send again* to override)
+- has no email address, or no named guests
+- would get a link that does not work, because their RSVP is closed or the deadline has passed
+
+Gmail allows about 100 recipients a day. The count beside the Send button includes any
+**CC Addresses** from Settings, and RSVP notifications use the same allowance.
+
 Everything is sent from **natalie.eric.2027@gmail.com**.
 
 ### Site content
@@ -70,8 +87,12 @@ in either place and the other follows.
 Every change to an RSVP, by a guest or by you, with what it was and what it became.
 
 ### Settings
-Global switches. The one that matters most is **RSVP Open** — a master off switch that
-closes RSVPs for everyone regardless of the individual party settings.
+Global switches. The two that matter most:
+
+- **RSVP Open** — a master off switch. FALSE closes RSVPs for everyone regardless of the
+  individual party settings.
+- **RSVP Deadline** — `yyyy-mm-dd`. Replies close at the end of that day, Vancouver time. A party
+  with its own deadline follows that one instead. If you set one, update the FAQ answer too.
 
 The admin password is deliberately **not** editable here. It lives in the Apps Script
 project (Project Settings → Script properties → `ADMIN_PASSWORD`).
@@ -100,8 +121,11 @@ which is deliberate: one person can RSVP for the household, and nobody needs a p
 means the links are worth sending directly to each party rather than posting anywhere public.
 
 Guests who lose the link are not stuck — the RSVP section lets them search their last name, and
-they pick their household from the results. That search only ever finds parties whose RSVP is
-**open**.
+they pick their household from the results. It needs the whole last name; accents, hyphens and
+apostrophes do not matter. It only ever finds parties whose RSVP is **open**.
+
+Anyone who knows a guest's last name can therefore open that household's RSVP. Every change is in
+the Change log and emailed to you, so an odd one can be spotted and put right.
 
 ---
 
@@ -111,9 +135,13 @@ For a long list, typing into the **Guests** tab is much faster than the portal. 
 as the party number, first name and last name; everything else can wait.
 
 Then open the portal and press **Reload from sheet**. Anything missing is filled in for you:
-guest IDs, party rows for any party number that didn't have one, party names, link codes and
-invite links. A party number typed as `7` becomes `0007`. New parties arrive **closed**, exactly
-like ones made in the portal, so nothing you type can accidentally go live before you send it.
+guest IDs, party rows for any party number that didn't have one, party names, the party's email
+addresses, link codes and invite links. A party number typed as `7` becomes `0007`.
+
+**Do not insert, delete or drag columns** in the Guests or Parties tabs. If they move, the site stops
+saving rather than file answers in the wrong place.
+
+New parties arrive **closed**, exactly like ones made in the portal, so nothing you type can accidentally go live before you send it.
 
 ---
 
@@ -146,10 +174,13 @@ the admin portal's Site content tab.
 
 ## If something needs doing by hand
 
+**Back up first.** Before each wave: open the sheet, File → Make a copy.
+
 **Redeploying the backend after a code change.** In the Apps Script editor:
 Deploy → Manage deployments → pencil icon → Version: **New version** → Deploy.
 That keeps the same URL. Choosing "New deployment" instead mints a new URL and breaks
 the site until the new one is pasted into `index.html` and `admin/index.html`.
+When both the backend and the pages change, deploy the backend first.
 
 **The sheet.** "Open the sheet" in the admin portal takes you there. Editing it directly
 works — the website reads it live — but the admin portal is safer because it logs
