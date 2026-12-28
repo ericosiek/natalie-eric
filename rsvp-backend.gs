@@ -31,6 +31,11 @@ var P = { PARTY:0, NAME:1, OPEN:2, TOKEN:3, LINK:4, WAVE:5, DEADLINE:6,
           INVITED:7, REPLIED:8, ATTENDING:9, EMAILS:10, NOTE:11, LASTREPLY:12,
           SENT:13, REMINDED:14, THANKED:15, OPENED:16, ADMIN:17 };
 var GUEST_COLS = 13, PARTY_COLS = 18;
+var GHEAD = ['Party','Prefix','First Name','Last Name','Email','Phone','Attending','Meal',
+             'Coming To','Dietary Notes','Updated','Guest ID','Admin Notes'];
+var PHEAD = ['Party','Party Name','RSVP Open','Link Code','Invite Link','Wave','RSVP Deadline',
+             'Invited','Replied','Attending','Email(s)','Note From Guests','Last Reply',
+             'Invite Sent','Reminder Sent','Thank You Sent','Invite Opened','Admin Notes'];
 
 /* How a guest is written out. The prefix (Mr., Mrs., Dr.) is optional and is
    never enough by itself: a row with a prefix and no name is still unnamed. */
@@ -84,7 +89,11 @@ function doGet(e){
       case 'site':   return json({ok:true, site:siteContent()});
       case 'find':   return json(findParties(p.q));
       case 'party':  return json(getParty(p.token));
-      case 'seen':   return json(markOpened(p.token));
+      case 'seen':
+        /* this one writes, so it waits its turn like everything else that does */
+        var seenLock = LockService.getScriptLock();
+        if(!seenLock.tryLock(8000)) return json({ok:false});
+        try{ return json(markOpened(p.token)); } finally { seenLock.releaseLock(); }
       default:       return json({ok:false, error:'Unknown action'});
     }
   }catch(err){ return json({ok:false, error:msg(err)}); }
@@ -93,7 +102,8 @@ function doGet(e){
 function doPost(e){
   var lock = LockService.getScriptLock();
   try{
-    lock.waitLock(25000);
+    if(!lock.tryLock(25000))
+      return json({ok:false, busy:true, error:'We are saving a few other things right now. Please wait a moment and try again.'});
     var b = JSON.parse(e.postData.contents);
     var a = b.action || '';
 
@@ -105,8 +115,9 @@ function doPost(e){
     if(a.indexOf('admin.') !== 0) return json({ok:false, error:'Unknown action'});
     if(!validSession(b.token))    return json({ok:false, error:'Your session expired. Please sign in again.', reauth:true});
 
+    if(a !== 'admin.logout' && a !== 'admin.data') assertColumns();
     switch(a){
-      case 'admin.data':        ensureSchema(); adoptSheetEdits(); return json({ok:true, data:adminData(b.light)});
+      case 'admin.data':        ensureSchema(); assertColumns(); adoptSheetEdits(); return json({ok:true, data:adminData(b.light)});
       case 'admin.log':         return json({ok:true, log:readLog()});
       case 'admin.saveGuest':   return json(adminSaveGuest(b));
       case 'admin.deleteGuest': return json(adminDeleteGuest(b));
@@ -169,9 +180,9 @@ function login(b){
 
   var token = Utilities.getUuid().replace(/-/g,'') + Utilities.getUuid().replace(/-/g,'');
   var sessions = readSessions();
-  sessions[token] = Date.now() + SESSION_HOURS*3600*1000;
+  sessions[token] = { exp: Date.now() + SESSION_HOURS*3600*1000, pw: passwordMark() };
   writeSessions(sessions);
-  return {ok:true, token:token, expires:sessions[token]};
+  return {ok:true, token:token, expires:sessions[token].exp};
 }
 
 function logout(b){
@@ -187,13 +198,19 @@ function readSessions(){
 }
 function writeSessions(s){
   var now = Date.now(), out = {};
-  Object.keys(s).forEach(function(k){ if(s[k] > now) out[k] = s[k]; });
+  Object.keys(s).forEach(function(k){ if(s[k] && s[k].exp > now) out[k] = s[k]; });
   props().setProperty('SESSIONS', JSON.stringify(out));
 }
 function validSession(token){
   if(!token) return false;
-  var s = readSessions();
-  return !!(s[token] && s[token] > Date.now());
+  var s = readSessions(), one = s.hasOwnProperty(token) ? s[token] : null;
+  return !!(one && one.exp > Date.now() && one.pw === passwordMark());
+}
+/* A fingerprint of the current password, kept with each sign-in, so changing
+   the password signs everybody out straight away. */
+function passwordMark(){
+  return Utilities.base64Encode(Utilities.computeDigest(
+    Utilities.DigestAlgorithm.SHA_256, 'ne|' + String(props().getProperty('ADMIN_PASSWORD') || '')));
 }
 
 /* ==========================================================================
@@ -252,15 +269,86 @@ function setCfg(key, value){
   var s = sheet(SH.CONFIG), v = s.getDataRange().getValues();
   for(var i=1;i<v.length;i++){
     if(String(v[i][0]).trim().toLowerCase() === String(key).trim().toLowerCase()){
-      s.getRange(i+1, 2).setValue(value); return;
+      s.getRange(i+1, 2).setNumberFormat('@').setValue(value); return;
     }
   }
   s.appendRow([key, value, '']);
 }
+/* Link codes come from the server's secure random source, not Math.random. */
 function newToken(){
   var abc = 'abcdefghjkmnpqrstuvwxyz23456789', out = '';
-  for(var i=0;i<8;i++) out += abc.charAt(Math.floor(Math.random()*abc.length));
+  var bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,
+                                      Utilities.getUuid() + Utilities.getUuid());
+  for(var i=0;i<8;i++) out += abc.charAt((bytes[i] & 255) % abc.length);
   return out;
+}
+function today(){ return Utilities.formatDate(new Date(), 'America/Vancouver', 'yyyy-MM-dd'); }
+function validEmail(e){ return /^[^\s@,;<>"]+@[^\s@,;<>"]+\.[^\s@,;<>".]{2,}$/.test(String(e||'')); }
+
+/* Sheets have a fixed number of rows; writing past the last one is an error. */
+function needRow(s, row){
+  var max = s.getMaxRows();
+  if(row > max) s.insertRowsAfter(max, row - max + 50);
+}
+
+/* The code finds columns by position. If a column has been inserted, removed
+   or dragged, stop rather than file answers under the wrong heading. A heading
+   that was only reworded is harmless and is let through. */
+function assertColumns(){
+  [[SH.GUESTS, GHEAD], [SH.PARTIES, PHEAD]].forEach(function(t){
+    var s = sheet(t[0]);
+    var hdr = s.getRange(1,1,1,Math.max(s.getLastColumn(), t[1].length)).getValues()[0]
+               .map(function(x){ return String(x).trim(); });
+    t[1].forEach(function(want, i){
+      if(hdr[i] !== want && hdr.indexOf(want) !== -1)
+        throw new Error('The columns in the ' + t[0] + ' tab have moved, so nothing was changed. ' +
+                        'Please email us at ' + sendAsAddress() + '.');
+    });
+  });
+}
+
+/* Names compared the way a person would: accents, apostrophes, hyphens,
+   capitals and spacing make no difference. */
+function normName(v){
+  return String(v == null ? '' : v).normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase()
+    .replace(/['\u2018\u2019\u02bc`\u00b4.]/g,'')
+    .replace(/[\s,_\-\u2010-\u2015]+/g,' ').trim();
+}
+
+/* What to call a household nobody has named: "Mary & David Wong", or
+   "Dixie Wong & Shawn Yu" when the surnames differ. */
+function householdName(guests){
+  var list = guests.filter(plainName);
+  if(!list.length) return '';
+  var last = String(list[0][G.LAST]||'').trim();
+  var same = last && list.every(function(g){
+    return String(g[G.LAST]||'').trim() === last && String(g[G.FIRST]||'').trim();
+  });
+  var names = list.map(function(g){ return same ? String(g[G.FIRST]).trim() : plainName(g); });
+  var tail = names.pop();
+  return (names.length ? names.join(', ') + ' & ' : '') + tail + (same ? ' ' + last : '');
+}
+function partyLabel(name, id, guests){
+  var n = String(name||'').trim();
+  if(n && !/^party \d+$/i.test(n)) return n;
+  return householdName(guests) || n || ('Party ' + id);
+}
+
+/* ==========================================================================
+   IS THIS PARTY'S RSVP OPEN?
+   The one place that decides. All three have to agree: the master switch in
+   Settings, the party's own lock, and the deadline (the party's own if it has
+   one, otherwise the one in Settings). The deadline day itself still counts.
+   ========================================================================== */
+function rsvpRules(){
+  return { master: isTrue(cfg('RSVP Open', true)), deadline: ymd(cfg('RSVP Deadline','')), today: today() };
+}
+function closedBecause(pv, rules){
+  if(!rules.master) return 'RSVPs are switched off in Settings';
+  var dl = ymd(pv[P.DEADLINE]) || rules.deadline;
+  if(/^\d{4}-\d{2}-\d{2}$/.test(dl) && rules.today > dl) return 'the RSVP deadline has passed';
+  if(!isTrue(pv[P.OPEN])) return 'their RSVP is closed';
+  return '';
 }
 function siteUrl(){
   return String(cfg('Site URL','https://natalie-eric.website')).replace(/\/+$/,'');
@@ -301,6 +389,7 @@ function endBatch(){
   if(!buf || !buf.length) return;
   try{
     var s = sheet(SH.LOG), row = s.getLastRow() + 1;
+    needRow(s, row + buf.length);
     s.getRange(row, 2, buf.length, 6).setNumberFormat('@');
     s.getRange(row, 1, buf.length, 7).setValues(buf);
   }catch(e){}
@@ -311,6 +400,7 @@ function logChange(party, guest, field, from, to, by){
   if(_logBuf){ _logBuf.push(line); return; }
   try{
     var s = sheet(SH.LOG), row = s.getLastRow() + 1;
+    needRow(s, row);
     s.getRange(row, 2, 1, 6).setNumberFormat('@');
     s.getRange(row, 1, 1, 7).setValues([line]);
   }catch(e){}
@@ -371,12 +461,13 @@ function weddingDate(){ return ymd(cfg('Wedding Date','2027-07-11')) || '2027-07
 function hhmm(v){
   if(v instanceof Date) return Utilities.formatDate(v, ss().getSpreadsheetTimeZone(), 'HH:mm');
   var t = String(v == null ? '' : v).trim();
-  var m = t.match(/^(\d{1,2}):(\d{2})/);
-  if(!m) return '';
-  var h = Number(m[1]);
-  if(/pm$/i.test(t) && h < 12) h += 12;
-  if(/am$/i.test(t) && h === 12) h = 0;
-  return (h < 10 ? '0' : '') + h + ':' + m[2];
+  var m = t.match(/^(\d{1,2})(?::(\d{2}))?(?::\d{2})?\s*(?:([ap])\.?m\.?)?$/i);
+  if(!m || (!m[2] && !m[3])) return '';                /* "15" alone is too vague */
+  var h = Number(m[1]), mins = m[2] || '00', half = (m[3]||'').toLowerCase();
+  if(half === 'p' && h < 12) h += 12;
+  if(half === 'a' && h === 12) h = 0;
+  if(h > 23 || Number(mins) > 59) return '';
+  return (h < 10 ? '0' : '') + h + ':' + mins;
 }
 function weddingTz(){ return String(cfg('Time Zone','-07:00')).trim() || '-07:00'; }
 
@@ -443,8 +534,8 @@ function scheduleState(){
 }
 
 /* ==========================================================================
-   PUBLIC: find a party by last name
-   Returns every open party containing that surname, each with the full list
+   PUBLIC: find a party by name
+   Returns every open party with a matching guest, each with the full list
    of names in it, so a guest can pick the right household. Parties that are
    not open are invisible, which is also what keeps invite waves private:
    a guest who has not been invited yet simply is not found, and learns
@@ -452,7 +543,10 @@ function scheduleState(){
    ========================================================================== */
 
 function findParties(q){
-  var needle = String(q||'').trim().toLowerCase();
+  /* Partial names work on purpose, from two letters: the start of a first or
+     last name, or any part of the full name. */
+  assertColumns();
+  var needle = normName(q);
   if(needle.length < 2) return {ok:true, matches:[]};
 
   var guests  = rows(SH.GUESTS);
@@ -470,27 +564,36 @@ function findParties(q){
 
   var hit = {};
   guests.forEach(function(g){
-    var last  = String(g[G.LAST] ||'').trim().toLowerCase();
-    var first = String(g[G.FIRST]||'').trim().toLowerCase();
-    var full  = (first+' '+last).trim();
-    if(last.indexOf(needle) === 0 || first.indexOf(needle) === 0 || full.indexOf(needle) > -1){
-      hit[pad(g[G.PARTY])] = true;
+    var last  = normName(g[G.LAST]);
+    var first = normName(g[G.FIRST]);
+    var full  = (first + ' ' + last).trim();
+    if(!full) return;
+    var tight = needle.replace(/ /g,'');
+    /* "berg" finds "van der Berg" and "garcia" finds "García-López" */
+    var part = needle.length > 2 && (' '+last+' ').indexOf(' '+needle+' ') !== -1;
+    var id = pad(g[G.PARTY]);
+    if(part || tight === last.replace(/ /g,'') || tight === full.replace(/ /g,'')){
+      hit[id] = 2;
+    } else if(last.indexOf(needle) === 0 || first.indexOf(needle) === 0 ||
+              full.indexOf(needle) !== -1 || last.replace(/ /g,'').indexOf(tight) === 0){
+      hit[id] = hit[id] || 1;
     }
   });
 
-  var out = [];
+  /* whole-name matches first, so the limit below never hides one behind partials */
+  var exact = [], partial = [], rules = rsvpRules();
   parties.forEach(function(r){
     var id = pad(r[P.PARTY]);
     if(!hit[id] || !r[P.TOKEN]) return;
-    if(!isTrue(r[P.OPEN])) return;
-    out.push({
+    if(closedBecause(r, rules)) return;
+    (hit[id] === 2 ? exact : partial).push({
       code:    String(r[P.TOKEN]),
-      label:   String(r[P.NAME] || ('Party '+id)),
+      label:   partyLabel(r[P.NAME], id, inParty[id] || []),
       invitee: formalNames(inParty[id] || []),
       members: members[id] || []
     });
   });
-  return {ok:true, matches: out.slice(0, 12)};
+  return {ok:true, matches: exact.concat(partial).slice(0, 12)};
 }
 
 /* ==========================================================================
@@ -510,7 +613,7 @@ function buildParty(row){
   var pv = sheet(SH.PARTIES).getRange(row,1,1,PARTY_COLS).getValues()[0];
   var id = pad(pv[P.PARTY]);
   var guests = rows(SH.GUESTS);
-  var list = [];
+  var list = [], mine = guests.filter(function(g){ return pad(g[G.PARTY]) === id; });
   guests.forEach(function(g, i){
     if(pad(g[G.PARTY]) !== id) return;
     var name = guestName(g);
@@ -528,19 +631,21 @@ function buildParty(row){
   return {
     code:      String(pv[P.TOKEN] || ''),
     partyId:   id,
-    label:     String(pv[P.NAME] || ('Party '+id)),
-    invitee:   formalNames(guests.filter(function(g){ return pad(g[G.PARTY]) === id; })),
-    open:      isTrue(pv[P.OPEN]),
+    label:     partyLabel(pv[P.NAME], id, mine),
+    invitee:   formalNames(mine),
+    open:      !closedBecause(pv, rsvpRules()),
     deadline:  ymd(pv[P.DEADLINE]),
     responded: list.some(function(g){ return g.attending === 'yes' || g.attending === 'no'; }),
     note:      String(pv[P.NOTE] || ''),
-    email:     String(pv[P.EMAILS] || '').split(/[,;]/)[0].trim(),
+    /* the address itself stays private; the page only needs to know we have one */
+    hasEmail:  !!String(pv[P.EMAILS] || '').trim(),
     guests:    list
   };
 }
 
 function getParty(token){
   if(!token) return {ok:false, error:'No invitation code was supplied.'};
+  assertColumns();
   var row = partyRowByToken(token);
   if(!row) return {ok:false, error:"We couldn't find that invitation link."};
   return {ok:true, site:siteContent(), party:buildParty(row)};
@@ -560,7 +665,7 @@ function getParty(token){
    read and no write at all. */
 function markOpened(token){
   if(!token) return {ok:false};
-  ensureSchema();
+  assertColumns();
   var row = partyRowByToken(token);
   if(!row) return {ok:false};
   var s = sheet(SH.PARTIES);
@@ -572,6 +677,8 @@ function markOpened(token){
 }
 
 function saveRsvp(body){
+  ensureSchema();
+  assertColumns();
   var row = partyRowByToken(body.token);
   if(!row) return {ok:false, error:"We couldn't find that invitation link."};
 
@@ -581,53 +688,69 @@ function saveRsvp(body){
             error:'RSVPs for your party are closed. Please email us and we will help.'};
   }
 
-  var gs = sheet(SH.GUESTS), byId = {};
-  before.guests.forEach(function(g){ byId[g.id] = g; });
+  var byId = {}, meals = mealList(), work = [], subs = body.guests || [];
+  before.guests.forEach(function(g){ byId['#'+g.id] = g; });
 
-  var stamp = new Date(), changes = [];
-  (body.guests || []).forEach(function(sub){
-    var t = byId[sub.id];
-    if(!t) return;
+  /* check everything first, so a reply is saved whole or not at all */
+  for(var i=0;i<subs.length;i++){
+    var sub = subs[i], t = byId['#'+sub.id];
+    if(!t) return {ok:false, stale:true,
+                   error:'Your invitation has been updated since you opened this page. Please refresh and send your reply again.'};
     var attending = sub.attending === 'yes' ? 'Yes' : sub.attending === 'no' ? 'No' : '';
-    var meal  = attending === 'Yes' ? String(sub.meal||'') : '';
-    var scope = attending === 'Yes' ? normScope(sub.scope) : '';
-    var diet  = attending === 'Yes' ? String(sub.diet||'') : '';
+    var meal  = attending === 'Yes' ? String(sub.meal||'').trim() : '';
+    if(meal && meal !== t.meal && meals.indexOf(meal) === -1)
+      return {ok:false, stale:true, error:'The menu has changed since you opened this page. Please refresh and choose a meal again.'};
+    work.push({ t:t, attending:attending, meal:meal,
+                scope: attending === 'Yes' ? normScope(sub.scope) : '',
+                diet:  attending === 'Yes' ? String(sub.diet||'').trim().slice(0,500) : '' });
+  }
 
-    if(normAttend(attending) !== t.attending){
-      changes.push([t.name,'Attending', t.attending || '(no reply)', normAttend(attending) || '(cleared)']);
-    }
-    if(meal !== t.meal) changes.push([t.name,'Meal', t.meal || '(none)', meal || '(none)']);
-    if(scope !== t.scope) changes.push([t.name,'Coming to', t.scope || '(none)', scope || '(none)']);
-    if(diet !== t.diet) changes.push([t.name,'Dietary notes', t.diet || '(none)', diet || '(none)']);
+  var gs = sheet(SH.GUESTS), stamp = new Date(), changes = [];
+  work.forEach(function(w){
+    var t = w.t, had = changes.length;
+    if(normAttend(w.attending) !== t.attending)
+      changes.push([t.name,'Attending', t.attending || '(no reply)', normAttend(w.attending) || '(cleared)']);
+    if(w.meal !== t.meal)   changes.push([t.name,'Meal', t.meal || '(none)', w.meal || '(none)']);
+    if(w.scope !== t.scope) changes.push([t.name,'Coming to', t.scope || '(none)', w.scope || '(none)']);
+    if(w.diet !== t.diet)   changes.push([t.name,'Dietary notes', t.diet || '(none)', w.diet || '(none)']);
+    if(changes.length === had) return;                /* nothing new for this guest */
 
-    gs.getRange(t.row, G.ATTENDING+1, 1, 4).setNumberFormat('@');
-    gs.getRange(t.row, G.ATTENDING+1).setValue(attending);
-    gs.getRange(t.row, G.MEAL+1).setValue(meal);
-    gs.getRange(t.row, G.SCOPE+1).setValue(scope);
-    gs.getRange(t.row, G.DIET+1).setValue(diet);
+    gs.getRange(t.row, G.ATTENDING+1, 1, 4).setNumberFormat('@')
+      .setValues([[w.attending, w.meal, w.scope, w.diet]]);
     gs.getRange(t.row, G.UPDATED+1).setValue(stamp);
   });
 
-  var ps = sheet(SH.PARTIES);
-  if(body.note)  ps.getRange(row, P.NOTE+1).setNumberFormat('@').setValue(String(body.note).slice(0,1000));
-  if(body.email){
-    /* add it to whatever is already there rather than overwriting, so a
-       second person replying does not wipe the first one's address */
-    var typed = String(body.email).split(/[,;]/).map(function(x){ return x.trim(); }).filter(String);
-    var have  = String(ps.getRange(row, P.EMAILS+1).getValue()||'')
-                  .split(/[,;]/).map(function(x){ return x.trim(); }).filter(String);
-    var seen = {}, merged = [];
-    have.concat(typed).forEach(function(e){
-      var k = e.toLowerCase();
-      if(k && !seen[k]){ seen[k] = true; merged.push(e); }
-    });
-    if(merged.join(', ') !== have.join(', ')){
-      ps.getRange(row, P.EMAILS+1).setNumberFormat('@').setValue(merged.join(', ').slice(0,500));
-      logChange(before.partyId, '', 'Email added', have.join(', ') || '(none)', merged.join(', '), 'guest');
+  var ps = sheet(SH.PARTIES), told = {};
+  if(body.note !== undefined && body.note !== null){
+    var note = String(body.note).trim().slice(0,1000);
+    if(note !== before.note.trim()){
+      ps.getRange(row, P.NOTE+1).setNumberFormat('@').setValue(note);
+      logChange(before.partyId, '', 'Note from guests', before.note, note, 'guest');
+      told.note = note || '(they cleared their note)';
     }
   }
-  ps.getRange(row, P.LASTREPLY+1).setValue(stamp);
 
+  /* An address typed on the form is used only when we have none for the party.
+     Otherwise it is passed on to Natalie and Eric to add, so nobody can put
+     themselves on another household's emails. */
+  var typed = String(body.email||'').split(/[,;]/)[0].trim();
+  if(typed){
+    if(!validEmail(typed)) typed = '';
+    var cell = ps.getRange(row, P.EMAILS+1), have = String(cell.getValue()||'').trim();
+    if(typed && have.toLowerCase().split(/[,;]\s*/).indexOf(typed.toLowerCase()) === -1){
+      if(!have){
+        cell.setNumberFormat('@').setValue(typed);
+        logChange(before.partyId, '', 'Email added', '(none)', typed, 'guest');
+        told.email = typed + ' (saved to their party)';
+      } else {
+        logChange(before.partyId, '', 'Email offered, not added', have, typed, 'guest');
+        told.email = typed + ' (NOT added: we already have ' + have + '. Add it in the portal if it is right.)';
+      }
+    }
+  }
+
+  var news = changes.length || told.note || told.email;
+  if(news) ps.getRange(row, P.LASTREPLY+1).setValue(stamp);
   SpreadsheetApp.flush();
 
   var isUpdate = before.responded;
@@ -636,8 +759,21 @@ function saveRsvp(body){
   });
 
   var after = buildParty(row);
-  try{ notifyRsvp(after, body, isUpdate, changes); }catch(e){}
+  if(news && mayNotify(before.partyId)){
+    try{ notifyRsvp(after, told, isUpdate, changes); }catch(e){}
+  }
   return {ok:true, party:after};
+}
+
+/* Notifications come out of the same daily allowance as invitations, so one
+   party can trigger at most ten an hour. The reply itself is always saved. */
+function mayNotify(partyId){
+  try{
+    var c = CacheService.getScriptCache(), k = 'notify_' + partyId, n = Number(c.get(k) || 0);
+    if(n >= 10) return false;
+    c.put(k, String(n + 1), 3600);
+  }catch(e){}
+  return true;
 }
 
 function notifyRsvp(party, body, isUpdate, changes){
@@ -703,7 +839,7 @@ function adoptSheetEdits(){
   var wrote = false;
 
   /* --- guests: fill in ids, remember which parties are referenced --- */
-  var gs = sheet(SH.GUESTS), gv = rows(SH.GUESTS), referenced = {};
+  var gs = sheet(SH.GUESTS), gv = rows(SH.GUESTS), referenced = {}, gids = {}, home = {};
   for(var i=0;i<gv.length;i++){
     var r = gv[i], row = i+2;
     var name = (String(r[G.FIRST]||'').trim()+' '+String(r[G.LAST]||'').trim()).trim();
@@ -720,16 +856,26 @@ function adoptSheetEdits(){
       wrote = true;
     }
     referenced[party] = true;
+    (home[party] = home[party] || []).push(r);
 
-    if(!String(r[G.GID]||'').trim()){
+    /* a row copied and pasted brings its id along; two guests must not share one */
+    var gid = String(r[G.GID]||'').trim(), dupe = gid && gids['#'+gid];
+    gids['#'+gid] = true;
+    if(!gid || dupe){
       gs.getRange(row, G.GID+1).setNumberFormat('@')
         .setValue('g-' + party + '-' + Utilities.getUuid().slice(0,6));
       wrote = true;
     }
   }
 
-  /* --- parties: create the missing ones, finish the incomplete ones --- */
-  var ps = sheet(SH.PARTIES), pv = rows(SH.PARTIES), seen = {}, used = {};
+  /* a guest can name a party that has no row yet; make it first, so it is
+     finished off below along with the rest */
+  var known = {};
+  rows(SH.PARTIES).forEach(function(r){ known[pad(r[P.PARTY])] = true; });
+  for(var key in referenced){ if(!known[key]){ ensureParty(key); wrote = true; } }
+
+  /* --- parties: finish the incomplete ones --- */
+  var ps = sheet(SH.PARTIES), pv = rows(SH.PARTIES), used = {};
   for(var j=0;j<pv.length;j++){
     var pr = pv[j], prow = j+2;
     var pid = pad(pr[P.PARTY]);
@@ -738,12 +884,20 @@ function adoptSheetEdits(){
       ps.getRange(prow, P.PARTY+1).setNumberFormat('@').setValue(pid);
       wrote = true;
     }
-    seen[pid] = true;
     if(pr[P.TOKEN]) used[String(pr[P.TOKEN])] = true;
 
-    if(!String(pr[P.NAME]||'').trim()){
-      ps.getRange(prow, P.NAME+1).setNumberFormat('@').setValue('Party ' + pid);
+    var label = partyLabel(pr[P.NAME], pid, home[pid] || []);
+    if(String(pr[P.NAME]||'').trim() !== label){
+      ps.getRange(prow, P.NAME+1).setNumberFormat('@').setValue(label);
       wrote = true;
+    }
+    if(!String(pr[P.EMAILS]||'').trim()){
+      var mails = (home[pid] || []).map(function(g){ return String(g[G.EMAIL]||'').trim(); })
+                    .filter(function(e, i, a){ return validEmail(e) && a.indexOf(e) === i; });
+      if(mails.length){
+        ps.getRange(prow, P.EMAILS+1).setNumberFormat('@').setValue(mails.join(', '));
+        wrote = true;
+      }
     }
     if(!String(pr[P.TOKEN]||'').trim()){
       var t; do { t = newToken(); } while(used[t]);
@@ -765,11 +919,6 @@ function adoptSheetEdits(){
       ps.getRange(prow, P.WAVE+1).setValue(1);
       wrote = true;
     }
-  }
-
-  /* a guest can name a party that has no row yet; make it */
-  for(var key in referenced){
-    if(!seen[key]){ ensureParty(key); wrote = true; }
   }
 
   if(wrote){ SpreadsheetApp.flush(); refreshPartyMetrics(); }
@@ -824,6 +973,7 @@ function adminData(light){
   var log = light ? null : readLog();
 
   return {
+    api:      2,        /* the portal checks this before it lets anyone edit */
     guests:   guests,
     parties:  parties,
     log:      log,      /* null when light; the Change log tab asks for it */
@@ -839,7 +989,7 @@ function adminData(light){
                 return { row:i+2, order:r[0], meal:String(r[1]||''), visible:isTrue(r[2]) };
               }).filter(function(x){ return x.meal; }),
     config:   rows(SH.CONFIG).map(function(r){
-                return { key:String(r[0]||''), value: r[1] instanceof Date ? ymd(r[1]) : String(r[1]===null?'':r[1]),
+                return { key:String(r[0]||''), value: r[1] instanceof Date ? (r[1].getFullYear() < 1950 ? hhmm(r[1]) : ymd(r[1])) : String(r[1]===null?'':r[1]),
                          help:String(r[2]||'') };
               }).filter(function(x){ return x.key; }),
     templates: rows(SH.TEMPLATES).map(function(r){
@@ -860,8 +1010,53 @@ function adminData(light){
 
 /* writeGuest does the sheet work and nothing else: no metrics, no reading
    the whole dataset back. The callers decide when to do those, once. */
+
+/* Rows move whenever anyone deletes or sorts, so a guest is always found by
+   id. Returns 0 when that guest is gone. */
+function guestRowById(id){
+  var v = rows(SH.GUESTS);
+  for(var i=0;i<v.length;i++){ if(String(v[i][G.GID]).trim() === String(id).trim()) return i+2; }
+  return 0;
+}
+var STALE = {ok:false, stale:true,
+             error:'That guest was changed or removed somewhere else, so nothing was saved. The list has been reloaded; please make the change again.'};
+/* Anything wrong with an edit, found before a single cell is written. */
+function guestProblem(g){
+  if(!g.id && g.row) return {ok:false, stale:true, error:'This page is out of date. Please refresh it and try again.'};
+  if(g.id && !guestRowById(g.id)) return STALE;
+  if((!g.id || g.party !== undefined) && !/^(?!0+$)\d{1,4}$/.test(String(g.party||'').trim()))
+    return {ok:false, error:'Every guest needs a party number, from 1 to 9999.'};
+  return null;
+}
+/* When a guest moves house their address goes with them, unless someone still
+   in the old party uses it too. */
+function moveEmail(email, from, to){
+  email = String(email||'').trim();
+  if(!email) return;
+  var low = email.toLowerCase(), s = sheet(SH.PARTIES);
+  var split = function(v){ return String(v||'').split(/[,;]/).map(function(x){ return x.trim(); }).filter(String); };
+  var shared = rows(SH.GUESTS).some(function(r){
+    return pad(r[G.PARTY]) === from && String(r[G.EMAIL]||'').trim().toLowerCase() === low; });
+  var a = partyRowById(from), b = partyRowById(to);
+  if(a && !shared){
+    var ca = s.getRange(a, P.EMAILS+1);
+    ca.setNumberFormat('@').setValue(split(ca.getValue()).filter(function(x){ return x.toLowerCase() !== low; }).join(', '));
+  }
+  if(b){
+    var cb = s.getRange(b, P.EMAILS+1), list = split(cb.getValue());
+    if(!list.some(function(x){ return x.toLowerCase() === low; })) list.push(email);
+    cb.setNumberFormat('@').setValue(list.join(', '));
+  }
+}
+
+/* Only the fields that were sent are changed; everything else on the row,
+   including a reply that arrived a moment ago, is left as it stands. */
 function writeGuest(g, knownParties){
+  var bad = guestProblem(g);
+  if(bad) return bad;
   var s = sheet(SH.GUESTS);
+  var row = g.id ? guestRowById(g.id) : 0;
+  if(row && g.party === undefined) g.party = s.getRange(row, G.PARTY+1).getValue();
   var party = pad(g.party);
   if(!party) return {ok:false, error:'Every guest needs a party number.'};
 
@@ -870,24 +1065,21 @@ function writeGuest(g, knownParties){
     if(knownParties) knownParties[party] = true;
   }
 
-  var row = Number(g.row || 0);
   var isNew = !row;
   var before = null, keepStamp = '';
 
   if(isNew){
     row = firstFreeGuestRow(s);
-    if(!g.id) g.id = 'g-' + party + '-' + Utilities.getUuid().slice(0,6);
+    needRow(s, row);
+    g.id = 'g-' + party + '-' + Utilities.getUuid().slice(0,6);
   } else {
     var cur = s.getRange(row,1,1,GUEST_COLS).getValues()[0];
     before = { party:pad(cur[G.PARTY]), prefix:String(cur[G.PREFIX]||''), first:String(cur[G.FIRST]||''), last:String(cur[G.LAST]||''),
                email:String(cur[G.EMAIL]||''), phone:String(cur[G.PHONE]||''),
                attending:normAttend(cur[G.ATTENDING]), meal:String(cur[G.MEAL]||''),
-               scope:normScope(cur[G.SCOPE]), diet:String(cur[G.DIET]||'') };
+               scope:normScope(cur[G.SCOPE]), diet:String(cur[G.DIET]||''), notes:String(cur[G.NOTES]||'') };
     keepStamp = cur[G.UPDATED] || '';
-    /* an admin page left open from before prefixes existed does not send one;
-       that must not read as "clear it" */
-    if(g.prefix === undefined) g.prefix = before.prefix;
-    if(!g.id) g.id = String(cur[G.GID] || ('g-'+party+'-'+Utilities.getUuid().slice(0,6)));
+    for(var k in before){ if(g[k] === undefined) g[k] = before[k]; }
   }
 
   var name = (String(g.first||'').trim()+' '+String(g.last||'').trim()).trim();
@@ -909,7 +1101,10 @@ function writeGuest(g, knownParties){
   if(isNew){
     logChange(party, name || '(unnamed)', 'Guest added', '', name || '(blank row)', 'admin');
   } else {
-    if(before.party !== party)             logChange(party, name, 'Moved party', before.party, party, 'admin');
+    if(before.party !== party){
+      logChange(party, name, 'Moved party', before.party, party, 'admin');
+      moveEmail(g.email, before.party, party);
+    }
     if(before.attending !== normAttend(attending))
       logChange(party, name, 'Attending', before.attending || '(no reply)', normAttend(attending) || '(cleared)', 'admin');
     if(before.meal  !== String(g.meal||''))  logChange(party, name, 'Meal',  before.meal  || '(none)', String(g.meal||'')  || '(none)', 'admin');
@@ -933,9 +1128,9 @@ function adminSaveGuest(b){
   return {ok:true, row:r.row, id:r.id, data:adminData(b.light)};
 }
 
-function removeGuestRow(row){
-  var s = sheet(SH.GUESTS);
-  if(!row) return;
+function removeGuest(id){
+  var s = sheet(SH.GUESTS), row = guestRowById(id);
+  if(!row) return;                          /* already gone, which is what was wanted */
   var cur = s.getRange(row,1,1,GUEST_COLS).getValues()[0];
   var name = (String(cur[G.FIRST]||'')+' '+String(cur[G.LAST]||'')).trim();
   logChange(pad(cur[G.PARTY]), name, 'Guest removed', name || '(blank row)', '', 'admin');
@@ -943,10 +1138,9 @@ function removeGuestRow(row){
 }
 
 function adminDeleteGuest(b){
-  var row = Number(b.row||0);
-  if(!row) return {ok:false, error:'No row given.'};
+  if(!b.id) return {ok:false, stale:true, error:'This page is out of date. Please refresh it and try again.'};
   beginBatch();
-  removeGuestRow(row);
+  removeGuest(b.id);
   refreshPartyMetrics();
   endBatch();
   return {ok:true, data:adminData(b.light)};
@@ -986,6 +1180,7 @@ function ensureParty(party){
   var t; do { t = newToken(); } while(used[t]);
 
   var row = firstFreeRow(s, 1);
+  needRow(s, row);
   s.getRange(row,1).setNumberFormat('@');
   s.getRange(row, P.PARTY+1).setValue(party);
   s.getRange(row, P.NAME+1).setValue('Party ' + party);
@@ -1009,6 +1204,13 @@ function writeParty(p){
   var row = partyRowById(id) || ensureParty(id);
   var s = sheet(SH.PARTIES);
   var cur = s.getRange(row,1,1,PARTY_COLS).getValues()[0];
+  /* only what was sent is changed */
+  if(p.name === undefined)     p.name = String(cur[P.NAME]||'');
+  if(p.open === undefined)     p.open = isTrue(cur[P.OPEN]);
+  if(p.wave === undefined)     p.wave = cur[P.WAVE];
+  if(p.deadline === undefined) p.deadline = cur[P.DEADLINE];
+  if(p.emails === undefined)   p.emails = String(cur[P.EMAILS]||'');
+  if(p.admin === undefined)    p.admin = String(cur[P.ADMIN]||'');
 
   if(isTrue(cur[P.OPEN]) !== !!p.open)
     logChange(id, '', 'RSVP open', isTrue(cur[P.OPEN]) ? 'yes' : 'no', p.open ? 'yes' : 'no', 'admin');
@@ -1020,8 +1222,8 @@ function writeParty(p){
   s.getRange(row, P.NAME+1).setNumberFormat('@').setValue(String(p.name||('Party '+id)));
   s.getRange(row, P.OPEN+1).insertCheckboxes();
   s.getRange(row, P.OPEN+1).setValue(!!p.open);
-  s.getRange(row, P.WAVE+1).setValue(p.wave === '' || p.wave === undefined ? '' : Number(p.wave));
-  s.getRange(row, P.DEADLINE+1).setValue(ymd(p.deadline));
+  s.getRange(row, P.WAVE+1).setValue(isNaN(Number(p.wave)) || p.wave === '' ? '' : Number(p.wave));
+  s.getRange(row, P.DEADLINE+1).setNumberFormat('@').setValue(ymd(p.deadline));
   s.getRange(row, P.EMAILS+1).setNumberFormat('@').setValue(String(p.emails||''));
   s.getRange(row, P.ADMIN+1).setNumberFormat('@').setValue(String(p.admin||''));
   if(!cur[P.TOKEN]){
@@ -1049,6 +1251,12 @@ function adminSaveParty(b){
    the lot in one request.
    ========================================================================== */
 function adminSavePartyBundle(b){
+  /* everything is checked before anything is written */
+  var edits = b.guests || [];
+  if((b.remove || []).length && !b.removeIds)
+    return {ok:false, stale:true, error:'This page is out of date. Please refresh it and try again.'};
+  for(var i=0;i<edits.length;i++){ var bad = guestProblem(edits[i]); if(bad) return bad; }
+
   beginBatch();
   var known = {};
   try{
@@ -1057,8 +1265,8 @@ function adminSavePartyBundle(b){
       if(!pr.ok){ endBatch(); return pr; }
       known[pad(b.party.party)] = true;
     }
-    (b.guests || []).forEach(function(g){ writeGuest(g, known); });
-    (b.remove || []).forEach(function(row){ removeGuestRow(Number(row)); });
+    edits.forEach(function(g){ writeGuest(g, known); });
+    (b.removeIds || []).forEach(removeGuest);
     refreshPartyMetrics();
   } finally { endBatch(); }
   return {ok:true, data:adminData(b.light === false ? false : true)};
@@ -1115,6 +1323,11 @@ var TABLES = {
 function adminSaveRows(b){
   var t = TABLES[b.table];
   if(!t) return {ok:false, error:'Unknown table.'};
+  if(b.table === 'schedule'){
+    var wrong = (b.rows || []).filter(function(r){
+      return String(r.title||'').trim() && (!hhmm(r.start) || !hhmm(r.end)); })[0];
+    if(wrong) return {ok:false, error:'"' + wrong.title + '" needs a start and an end time, like 15:30 or 3:30pm. Nothing was saved.'};
+  }
   var s = sheet(t.name);
   var last = s.getMaxRows();
   if(last > 1) s.getRange(2,1,last-1,t.cols).clearContent();
@@ -1154,21 +1367,40 @@ function syncMealsToConfig(){
 }
 function syncConfigToMeals(text){
   var wanted = String(text||'').split(',').map(function(x){ return x.trim(); }).filter(String);
-  var have = rows(SH.MEALS).map(function(r){ return String(r[1]).trim(); });
   /* nothing to do if the two already agree */
   var visible = mealList();
   if(visible.length === wanted.length && visible.every(function(m,i){ return m === wanted[i]; })) return;
 
+  /* meals that are hidden stay on the list, still hidden */
+  var hidden = rows(SH.MEALS).filter(function(r){ return String(r[1]).trim() && !isTrue(r[2]); })
+    .map(function(r){ return String(r[1]).trim(); }).filter(function(m){ return wanted.indexOf(m) === -1; });
+  var all = wanted.map(function(m){ return [m, true]; }).concat(hidden.map(function(m){ return [m, false]; }));
   var s = sheet(SH.MEALS), last = s.getMaxRows();
   if(last > 1) s.getRange(2,1,last-1,3).clearContent();
-  if(wanted.length){
-    s.getRange(2,1,wanted.length,3).setValues(wanted.map(function(m,i){ return [i+1, m, true]; }));
-    s.getRange(2,3,wanted.length,1).insertCheckboxes();
-    s.getRange(2,3,wanted.length,1).setValues(wanted.map(function(){ return [true]; }));
+  if(all.length){
+    s.getRange(2,1,all.length,3).setValues(all.map(function(m,i){ return [i+1, m[0], m[1]]; }));
+    s.getRange(2,3,all.length,1).insertCheckboxes();
+    s.getRange(2,3,all.length,1).setValues(all.map(function(m){ return [m[1]]; }));
   }
 }
 
+/* Settings that would quietly break the site if mistyped. */
+function configProblem(k, v){
+  v = String(v === null || v === undefined ? '' : v).trim();
+  if(k === 'Time Zone' && !/^[+-]\d{2}:\d{2}$/.test(v)) return 'Time Zone needs to look like -07:00.';
+  if(k === 'Countdown To' && v && !hhmm(v)) return 'Countdown To needs a time like 15:30.';
+  if(k === 'Wedding Date' && !/^\d{4}-\d{2}-\d{2}$/.test(v)) return 'Wedding Date needs to look like 2027-07-11.';
+  if(k === 'RSVP Deadline' && v && !/^\d{4}-\d{2}-\d{2}$/.test(v)) return 'RSVP Deadline needs to look like 2027-04-15, or be blank.';
+  if(k === 'RSVP Open' && !/^(true|false)$/i.test(v)) return 'RSVP Open needs to be TRUE or FALSE.';
+  return '';
+}
+
 function adminSaveConfig(b){
+  var list = b.config || [];
+  for(var i=0;i<list.length;i++){
+    var why = configProblem(String(list[i].key||'').trim(), list[i].value);
+    if(why) return {ok:false, error:why + ' Nothing was saved.'};
+  }
   var meals = null;
   (b.config || []).forEach(function(c){
     var k = String(c.key||'').trim();
@@ -1207,12 +1439,16 @@ function partyForMail(row){
   var pv = sheet(SH.PARTIES).getRange(row,1,1,PARTY_COLS).getValues()[0];
   var id = pad(pv[P.PARTY]);
   var guests = rows(SH.GUESTS).filter(function(g){ return pad(g[G.PARTY]) === id; });
+  var label = partyLabel(pv[P.NAME], id, guests);
   /* with prefixes: "Mrs. Mary Wong and Mr. David Wong". Without: first names. */
   var names = formalNames(guests) ||
               joinNames(guests.map(function(g){ return String(g[G.FIRST]||'').trim(); }).filter(String));
   return {
     row: row, partyId: id,
-    label: String(pv[P.NAME] || ('Party '+id)),
+    label: label,
+    named: guests.some(plainName),
+    closed: closedBecause(pv, rsvpRules()),
+    sent: pv[P.SENT], reminded: pv[P.REMINDED],
     names: names,
     /* Built from this party's own token. A stored link that has lost its token
        (an old row, a stray paste) is ignored rather than sent to a guest. */
@@ -1222,8 +1458,8 @@ function partyForMail(row){
              if(tok && stored && stored.indexOf(tok) !== -1) return stored;
              return tok ? siteUrl() + '/?i=' + tok : siteUrl();
            })(),
-    deadline: prettyDate(pv[P.DEADLINE]),
-    emails: String(pv[P.EMAILS]||'').split(/[,;]/).map(function(x){return x.trim();}).filter(String)
+    deadline: prettyDate(pv[P.DEADLINE] || cfg('RSVP Deadline','')),
+    emails: String(pv[P.EMAILS]||'').split(/[,;]/).map(function(x){return x.trim();}).filter(validEmail)
   };
 }
 
@@ -1314,13 +1550,35 @@ function adminSend(b){
 
   var kind = b.kind || 'custom';
   var s = sheet(SH.PARTIES);
-  var sent = [], skipped = [], failed = [];
+  var sent = [], skipped = [], failed = [], again = !!b.resend;
+  var hasLink = /\[\[.+?\]\]|\{\{\s*link\s*\}\}/i.test(String(b.body));
+  var left = 100;
+  try{ left = MailApp.getRemainingDailyQuota(); }catch(e){}
+
+  /* Guests cannot reply while a send is running, so each request stays short.
+     The portal sends a long list a few parties at a time. */
+  if(ids.length > 5){
+    ids.slice(5).forEach(function(id){ skipped.push(id + ' (not sent yet, refresh the portal and send again)'); });
+    ids = ids.slice(0,5);
+  }
 
   ids.forEach(function(id){
     var row = partyRowById(id);
     if(!row){ skipped.push(id + ' (no such party)'); return; }
     var party = partyForMail(row);
-    if(!party.emails.length){ skipped.push(party.label + ' (no email address)'); return; }
+    var skip = function(why){ skipped.push(party.label + ' (' + why + ')'); };
+    if(!party.emails.length) return skip('no email address');
+    if(!party.named)         return skip('no named guests, so there would be nobody to RSVP for');
+
+    if(kind === 'invite'){
+      if(party.sent && !again) return skip('already invited');
+      /* sending opens the party's own lock, but not the other two */
+      if(party.closed && party.closed !== 'their RSVP is closed') return skip(party.closed);
+    } else if(hasLink && party.closed){
+      return skip(party.closed + ', so the link would not work for them');
+    }
+    if(kind === 'reminder' && !again && party.reminded &&
+       Date.now() - new Date(party.reminded).getTime() < 24*3600*1000) return skip('reminded in the last day');
 
     try{
       var opts = mailOptions();
@@ -1333,10 +1591,15 @@ function adminSend(b){
       });
       if(cc.length) opts.cc = cc.join(',');
 
+      var need = party.emails.length + cc.length;
+      if(need > left){ failed.push(party.label + " (over today's Gmail limit, try again tomorrow)"); return; }
+
       GmailApp.sendEmail(party.emails.join(','),
                          fillTokens(b.subject, party),
                          plainFallback(b.body, party),
                          opts);
+
+      left -= need;
 
       if(kind === 'invite'){
         s.getRange(row, P.SENT+1).setValue(new Date());
@@ -1344,6 +1607,7 @@ function adminSend(b){
         s.getRange(row, P.OPEN+1).setValue(true);
         logChange(id, '', 'Invitation sent', '', party.emails.join(', '), 'admin');
         logChange(id, '', 'RSVP open', 'no', 'yes', 'admin (invite sent)');
+        SpreadsheetApp.flush();
       } else if(kind === 'reminder'){
         s.getRange(row, P.REMINDED+1).setValue(new Date());
         logChange(id, '', 'Reminder sent', '', party.emails.join(', '), 'admin');
@@ -1383,26 +1647,21 @@ function setup(){
      disturbing what is already in the sheet. */
   ensurePrefixColumn(g);
   insertColumnFor(g, 'Coming To', 'Meal');
-  var gHead = ['Party','Prefix','First Name','Last Name','Email','Phone','Attending','Meal',
-               'Coming To','Dietary Notes','Updated','Guest ID','Admin Notes'];
   if(g.getMaxColumns() < GUEST_COLS) g.insertColumnsAfter(g.getMaxColumns(), GUEST_COLS - g.getMaxColumns());
-  g.getRange(1,1,1,GUEST_COLS).setValues([gHead]);
+  g.getRange(1,1,1,GUEST_COLS).setValues([GHEAD]);
   g.getRange('A2:A').setNumberFormat('@');
   styleHeader(g, GUEST_COLS);
   [70,80,120,120,220,150,90,150,230,200,150,150,200].forEach(function(w,i){ g.setColumnWidth(i+1, w); });
   g.setFrozenRows(1);
-  g.getRange(2, G.ATTENDING+1, 1999, 1).setDataValidation(
+  g.getRange(2, G.ATTENDING+1, g.getMaxRows()-1, 1).setDataValidation(
     SpreadsheetApp.newDataValidation().requireValueInList(['Yes','No'], true).setAllowInvalid(true).build());
-  g.getRange(2, G.SCOPE+1, 1999, 1).setDataValidation(
+  g.getRange(2, G.SCOPE+1, g.getMaxRows()-1, 1).setDataValidation(
     SpreadsheetApp.newDataValidation().requireValueInList(SCOPES, true).setAllowInvalid(true).build());
 
   /* ---------- Parties, with migration from the older column order ---------- */
   var p = s.getSheetByName(SH.PARTIES) || s.insertSheet(SH.PARTIES, 1);
   insertColumnFor(p, 'Thank You Sent', 'Reminder Sent');
   insertColumnFor(p, 'Invite Opened', 'Thank You Sent');
-  var pHead = ['Party','Party Name','RSVP Open','Link Code','Invite Link','Wave','RSVP Deadline',
-               'Invited','Replied','Attending','Email(s)','Note From Guests','Last Reply',
-               'Invite Sent','Reminder Sent','Thank You Sent','Invite Opened','Admin Notes'];
   var oldHead = p.getLastColumn() >= 6 ? String(p.getRange(1,6).getValue()).trim() : '';
   if(oldHead === 'Invited'){
     var old = p.getLastRow() > 1 ? p.getRange(2,1,p.getLastRow()-1,12).getValues() : [];
@@ -1411,11 +1670,11 @@ function setup(){
     });
     p.clear();
     if(p.getMaxColumns() < PARTY_COLS) p.insertColumnsAfter(p.getMaxColumns(), PARTY_COLS - p.getMaxColumns());
-    p.getRange(1,1,1,PARTY_COLS).setValues([pHead]);
+    p.getRange(1,1,1,PARTY_COLS).setValues([PHEAD]);
     if(moved.length) p.getRange(2,1,moved.length,PARTY_COLS).setValues(moved);
   } else {
     if(p.getMaxColumns() < PARTY_COLS) p.insertColumnsAfter(p.getMaxColumns(), PARTY_COLS - p.getMaxColumns());
-    p.getRange(1,1,1,PARTY_COLS).setValues([pHead]);
+    p.getRange(1,1,1,PARTY_COLS).setValues([PHEAD]);
   }
   p.getRange('A2:A').setNumberFormat('@');
   styleHeader(p, PARTY_COLS);
@@ -1433,6 +1692,7 @@ function setup(){
   c.getRange(1,1,1,3).setValues([['Setting','Value','What it does']]);
   seedConfig([
     ['RSVP Open','TRUE','Master switch. FALSE closes RSVPs for everyone, whatever the Parties tab says.'],
+    ['RSVP Deadline','','Optional, yyyy-mm-dd, e.g. 2027-04-15. Replies close at the end of that day (Vancouver time). A party can have its own.'],
     ['Site URL','https://natalie-eric.website','Used to build each party invite link.'],
     ['Wedding Date','2027-07-11','The day itself. Drives the countdown and every calendar entry.'],
     ['Time Zone','-07:00','Vancouver runs at -07:00 in July. Calendar entries are written against this.'],
@@ -1442,7 +1702,7 @@ function setup(){
     ['Notify Email','natalie.eric.2027@gmail.com','Where RSVP notifications go.'],
     ['Notify On RSVP','TRUE','FALSE stops the notification emails.'],
     ['Send As','natalie.eric.2027@gmail.com','The Gmail alias every email is sent from. Must be a verified alias on this account.'],
-    ['CC Addresses','natalie.eric.2027@gmail.com, ericosiek@gmail.com, natalie.wong58@gmail.com','Copied on every email to a guest, comma separated. Blank copies nobody.']
+    ['CC Addresses','','Copied on every email to a guest, comma separated. Each one counts towards the 100 a day Gmail allows. Blank copies nobody.']
   ]);
   styleHeader(c, 3);
   [170,330,560].forEach(function(w,i){ c.setColumnWidth(i+1, w); });
@@ -1556,14 +1816,7 @@ function ensureSchema(){
   }catch(e){}
 }
 
-/* The prefix column was first added by hand with no heading, so a blank
-   heading in its place is named rather than given a second column. */
-function ensurePrefixColumn(g){
-  var h = g.getRange(1,1,1,3).getValues()[0].map(function(x){ return String(x).trim(); });
-  if(h[1] === 'Prefix') return;
-  if(h[1] === '' && h[2] === 'First Name') g.getRange(1,2).setValue('Prefix');
-  else insertColumnFor(g, 'Prefix', 'Party');
-}
+function ensurePrefixColumn(g){ insertColumnFor(g, 'Prefix', 'Party'); }
 
 /* Adds a column that a later version of the site needs, in the right place,
    leaving every existing value where it was. Does nothing if it is already
@@ -1575,6 +1828,13 @@ function insertColumnFor(sh, header, after){
   if(hdr.indexOf(header) !== -1) return false;
   var at = hdr.indexOf(after);
   if(at === -1) return false;
+  /* If the column in that place carries a heading we do not know (or none),
+     somebody reworded it. Put the heading back; do not add a second column. */
+  var known = sh.getName() === SH.GUESTS ? GHEAD : PHEAD;
+  if(at + 1 < hdr.length && known.indexOf(hdr[at+1]) === -1){
+    sh.getRange(1, at + 2).setValue(header);
+    return true;
+  }
   sh.insertColumnAfter(at + 1);
   sh.getRange(1, at + 2).setValue(header);
   return true;

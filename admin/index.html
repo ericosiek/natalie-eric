@@ -206,8 +206,11 @@ async function api(action, payload){
     body: JSON.stringify(body)
   });
   const j = await r.json();
-  if(j.reauth){ signOut(); throw new Error(j.error); }
-  if(!j.ok) throw new Error(j.error || 'Something went wrong.');
+  if(j.reauth){
+    if(action !== 'admin.logout') showLogin();
+    throw new Error(j.error);
+  }
+  if(!j.ok) throw Object.assign(new Error(j.error || 'Something went wrong.'), {server:true, stale:!!j.stale, busy:!!j.busy});
   if(j.data){
     const keepLog = D && D.log;
     D = j.data;
@@ -220,7 +223,7 @@ async function api(action, payload){
    Every field writes itself a moment after you stop typing, so there is
    never unsaved work sitting in the page waiting to be lost. Edits are
    collected per party and sent as one request. */
-const pending = new Map();      /* pid -> {party:{}, guests:Map(row->{}), remove:Set} */
+const pending = new Map();      /* pid -> {party:{}, guests:Map(id->changed fields), remove:Set of ids} */
 const timers  = new Map();
 let saving = 0;
 
@@ -231,7 +234,7 @@ function draft(pid){
 function markDirty(pid){
   setSaveState(pid, 'unsaved');
   clearTimeout(timers.get(pid));
-  timers.set(pid, setTimeout(() => flush(pid), 900));
+  timers.set(pid, setTimeout(() => flush(pid).catch(()=>{}), 900));
 }
 function setSaveState(pid, state){
   const el = document.querySelector('.a-card[data-party="'+cssEsc(pid)+'"] [data-state]');
@@ -249,21 +252,41 @@ async function flush(pid, opts){
   const d = pending.get(pid);
   if(!d || (!d.party && !d.guests.size && !d.remove.size)) return;
   pending.delete(pid);
+  const moved = Array.from(d.guests.values()).some(g => g.party !== undefined);
 
   const payload = {
     party:  d.party || undefined,
     guests: Array.from(d.guests.values()),
-    remove: Array.from(d.remove)
+    removeIds: Array.from(d.remove)
   };
   setSaveState(pid, 'saving');
   saving++;
   try{
     await api('admin.savePartyBundle', payload);
     setSaveState(pid, 'saved');
-    if(!(opts && opts.quiet)) refreshCardChrome(pid);
+    if(pending.has(pid)) setSaveState(pid, 'unsaved');
+    if(!(opts && opts.quiet)){
+      if(moved){ await flushAll(); renderCards(); } else refreshCardChrome(pid);
+    }
   }catch(e){
-    setSaveState(pid, 'error');
     toast(e.message, true);
+    if(e.stale){
+      /* somebody else changed this; show what is really there */
+      try{ await api('admin.data'); renderCards(); }catch(_){}
+      throw e;
+    }
+    /* put it back in the queue, underneath anything typed since */
+    const now = draft(pid);
+    if(d.party) now.party = Object.assign({}, d.party, now.party || {});
+    d.guests.forEach((g,id) => now.guests.set(id, Object.assign({}, g, now.guests.get(id) || {})));
+    d.remove.forEach(id => { now.remove.add(id); now.guests.delete(id); });
+    setSaveState(pid, 'error');
+    /* a dropped connection is worth trying again; a refusal is not, until
+       whatever it objected to has been changed */
+    if(TOKEN && (!e.server || e.busy)){
+      clearTimeout(timers.get(pid));
+      timers.set(pid, setTimeout(() => flush(pid).catch(()=>{}), 8000));
+    }
     throw e;
   }finally{ saving--; }
 }
@@ -282,7 +305,6 @@ function refreshCardChrome(pid){
   if(!p || !card) return;
   const head = card.querySelector('.a-head');
   if(head) head.innerHTML = cardHead(p);
-  const t = card.querySelector('.a-head [data-toggle-hit]');
   wireHead(card, pid);
   renderTotals();
 }
@@ -315,15 +337,27 @@ async function signIn(){
     $('#go').disabled = false; $('#go').textContent = 'Sign in';
   }
 }
-function signOut(){
-  try{ api('admin.logout'); }catch(e){}
+function showLogin(){
   TOKEN = ''; sessionStorage.removeItem('ne_admin');
   $('#app').hidden = true; $('#login').hidden = false;
+}
+async function signOut(){
+  await flushAll();
+  if(pending.size && !confirm('Some changes have not been saved. Sign out anyway?')) return;
+  pending.clear();
+  api('admin.logout').catch(()=>{});      /* the token is read before it is cleared */
+  showLogin();
 }
 
 async function boot(){
   try{
     await api('admin.data');
+    if(!(D.api >= 2)){
+      showLogin();
+      $('#loginErr').innerHTML = '<div class="notice error">The website has been updated but its Apps Script has not. '+
+        'Paste in the new rsvp-backend.gs and deploy a new version, then sign in again.</div>';
+      return;
+    }
     $('#login').hidden = true; $('#app').hidden = false;
     renderTabs(); render();
   }catch(e){
@@ -357,11 +391,21 @@ function partyGuests(pid){ return D.guests.filter(g => g.party === pid); }
 function renderTotals(){
   const el = document.querySelector('#p-guests .stat');
   if(!el) return;
+  const named = D.guests.filter(g => g.first || g.last);
   el.innerHTML = `
     <div><b>${D.parties.length}</b><span>Parties</span></div>
-    <div><b>${D.guests.length}</b><span>Guests</span></div>
+    <div><b>${named.length}</b><span>Guests</span></div>
     <div><b>${D.guests.filter(g => g.attending).length}</b><span>Replied</span></div>
     <div><b>${D.guests.filter(g => g.attending === 'yes').length}</b><span>Attending</span></div>`;
+  const tally = $('#tally');
+  if(!tally) return;
+  const yes = D.guests.filter(g => g.attending === 'yes');
+  const count = key => {
+    const m = new Map();
+    yes.forEach(g => { const k = g[key] || (key === 'meal' ? 'no meal chosen' : 'not said'); m.set(k, (m.get(k)||0) + 1); });
+    return [...m].map(([k,n]) => '<b>'+n+'</b> '+h(k)).join(' &middot; ');
+  };
+  tally.innerHTML = yes.length ? 'Meals: '+count('meal')+'<br>Coming to: '+count('scope') : '';
 }
 
 /* The parties a search term matches. Kept apart from the drawing so that
@@ -393,6 +437,7 @@ function renderGuests(){
 
   $('#p-guests').innerHTML = `
     <div class="stat"></div>
+    <p class="a-note" id="tally" style="margin:-.4rem 0 1.2rem;line-height:1.9"></p>
     <div class="a-bar">
       <input class="a-search" type="text" id="q" placeholder="Search name, email or party"
              value="${h(window.__q||'')}">
@@ -457,7 +502,7 @@ const SCOPES = ['Wedding Ceremony & Reception',
 
 function guestRow(g){
   return `
-    <tr data-row="${g.row}">
+    <tr data-id="${h(g.id)}">
       <td><input type="text" data-g="prefix" value="${h(g.prefix)}" list="prefixes" placeholder="Mr."></td>
       <td><input type="text" data-g="first" value="${h(g.first)}"></td>
       <td><input type="text" data-g="last" value="${h(g.last)}"></td>
@@ -479,7 +524,7 @@ function guestRow(g){
       </select></td>
       <td><input type="text" data-g="diet" value="${h(g.diet)}"></td>
       <td><input type="text" data-g="party" value="${h(g.party)}" style="width:74px"></td>
-      <td><button class="btn ghost tiny danger" data-del="${g.row}">Remove</button></td>
+      <td><button class="btn ghost tiny danger" data-del>Remove</button></td>
     </tr>`;
 }
 
@@ -585,32 +630,31 @@ function wireCards(){
     if(!body) return;
 
     /* ---- party fields: save themselves ---- */
-    const readParty = () => {
-      const f = k => card.querySelector('[data-f="'+k+'"]');
-      return {
-        party: pid, name: f('name').value, wave: f('wave').value,
-        deadline: f('deadline').value, open: f('open').value === 'yes',
-        emails: f('emails').value, admin: f('admin').value
-      };
+    const setParty = el => {
+      const k = el.dataset.f, d = draft(pid);
+      d.party = Object.assign(d.party || {party:pid},
+                              {[k]: k === 'open' ? el.value === 'yes' : el.value});
     };
     body.querySelectorAll('[data-f]').forEach(el => {
       const ev = el.tagName === 'SELECT' || el.type === 'date' ? 'change' : 'input';
-      el.addEventListener(ev, () => { draft(pid).party = readParty(); markDirty(pid); });
+      el.addEventListener(ev, () => {
+        if(el.dataset.f === 'emails') el.dataset.mirror = '';
+        setParty(el); markDirty(pid);
+      });
     });
 
     /* ---- guest fields: save themselves, and keep the party emails in step ---- */
     const wireRow = tr => {
-      const row = Number(tr.dataset.row);
-      const read = () => {
-        const g = k => tr.querySelector('[data-g="'+k+'"]').value;
-        return { row, party: g('party'), prefix: g('prefix'), first: g('first'), last: g('last'),
-                 email: g('email'), phone: g('phone'), attending: g('attending'),
-                 meal: g('meal'), scope: g('scope'), diet: g('diet') };
-      };
+      const id = tr.dataset.id;
       tr.querySelectorAll('[data-g]').forEach(el => {
-        const ev = el.tagName === 'SELECT' ? 'change' : 'input';
+        /* the party number waits until you leave the box, so typing 0012 does
+           not file the guest under 0, 00 and 001 on the way */
+        const ev = el.tagName === 'SELECT' || el.dataset.g === 'party' ? 'change' : 'input';
         el.addEventListener(ev, () => {
-          draft(pid).guests.set(row, read());
+          /* only what was touched is sent, so a reply that has just come in
+             from the guest is never overwritten by an old copy of it */
+          const gs = draft(pid).guests;
+          gs.set(id, Object.assign(gs.get(id) || {id}, {[el.dataset.g]: el.value}));
           if(el.dataset.g === 'email'){
             const box = card.querySelector('[data-f="emails"]');
             const mirrored = guestEmailsFor(pid, card);
@@ -618,7 +662,7 @@ function wireCards(){
             if(box && (!box.value.trim() || box.dataset.mirror === '1')){
               box.value = mirrored;
               box.dataset.mirror = '1';
-              draft(pid).party = readParty();
+              setParty(box);
             }
           }
           markDirty(pid);
@@ -627,12 +671,10 @@ function wireCards(){
       tr.querySelector('[data-del]').onclick = async () => {
         if(!confirm('Remove this guest? This cannot be undone.')) return;
         const d = draft(pid);
-        d.guests.delete(row);
-        d.remove.add(row);
+        d.guests.delete(id);
+        d.remove.add(id);
         tr.remove();
-        markDirty(pid);
-        await flush(pid);
-        renderGuests();
+        try{ await flush(pid, {quiet:true}); await flushAll(); renderCards(); }catch(e){}
       };
     };
     body.querySelectorAll('tbody tr').forEach(wireRow);
@@ -655,11 +697,11 @@ function wireCards(){
         await flush(pid);                               /* keep what is on screen */
         const sel = card.querySelector('[data-n]');
         const howMany = Math.max(1, Math.min(10, Number((sel||{}).value || 1)));
-        const before = new Set(partyGuests(pid).map(g => g.row));
+        const before = new Set(partyGuests(pid).map(g => g.id));
         for(let k=0;k<howMany;k++){
           await api('admin.saveGuest', {guest:{party:pid, first:'', last:''}});
         }
-        const added = partyGuests(pid).filter(g => !before.has(g.row));
+        const added = partyGuests(pid).filter(g => !before.has(g.id));
         const tbody = card.querySelector('tbody');
         if(added.length && tbody){
           added.forEach(g => tbody.insertAdjacentHTML('beforeend', guestRow(g)));
@@ -682,7 +724,9 @@ function wireCards(){
       await run(() => api('admin.deleteParty', {party: pid}), 'Party deleted');
     };
     body.querySelectorAll('[data-mail]').forEach(b => b.onclick = async () => {
-      await flush(pid).catch(()=>{});
+      await flushAll();
+      const t = D.templates.find(x => x.key === b.dataset.mail);
+      if(t){ window.__subject = t.subject; window.__body = t.body; }
       tab = 'email'; window.__mailKind = b.dataset.mail; window.__mailTo = [pid];
       renderTabs(); render();
     });
@@ -728,9 +772,10 @@ function waves(){
 }
 
 function renderEmail(){
-  const kind = window.__mailKind || 'custom';
+  /* the page opens on the invitation, so it has to count as one */
+  const kind = window.__mailKind || (window.__mailKind = 'invite');
   const chosen = new Set(window.__mailTo || []);
-  const tpl = D.templates.find(t => t.key === (kind === 'custom' ? 'invite' : kind))
+  const tpl = D.templates.find(t => t.key === kind)
            || D.templates[0] || {subject:'', body:''};
   if(window.__subject === undefined){ window.__subject = tpl.subject; window.__body = tpl.body; }
 
@@ -746,7 +791,7 @@ function renderEmail(){
               ${D.templates.map(t => `<option value="${h(t.key)}">${h(t.key)}</option>`).join('')}
             </select>
             <select id="kind" style="max-width:260px">
-              <option value="custom"${kind==='custom'?' selected':''}>Just send it</option>
+              <option value="custom"${kind==='custom'?' selected':''}>Something else</option>
               <option value="invite"${kind==='invite'?' selected':''}>This is the invitation</option>
               <option value="reminder"${kind==='reminder'?' selected':''}>This is a reminder</option>
               <option value="thanks"${kind==='thanks'?' selected':''}>This is a thank you</option>
@@ -793,6 +838,8 @@ function renderEmail(){
           </div>
           <div class="a-bar" style="margin-top:1.2rem">
             <span class="a-note" id="count"></span>
+            <label class="a-note" style="display:flex;gap:.45rem;align-items:center">
+              <input type="checkbox" id="resend" style="width:auto"> Send again to parties who already got this</label>
             <span class="grow"></span>
             <button class="btn ghost sm" id="refreshPrev">Refresh preview</button>
             <button class="btn sm" id="send">Send</button>
@@ -811,9 +858,12 @@ function renderEmail(){
   /* How many addresses this send will actually touch, against what Gmail will
      still let us send today — the number that matters while the address is
      still building up a reputation. */
+  const copies = String(((D.config||[]).find(c => c.key === 'CC Addresses')||{}).value||'')
+                   .split(/[,;]/).filter(x => x.trim()).length;
   const addressCount = () => pick().reduce((n,id) => {
     const p = D.parties.find(x => x.party === id) || {};
-    return n + String(p.emails||'').split(/[,;]/).map(x=>x.trim()).filter(Boolean).length;
+    const to = String(p.emails||'').split(/[,;]/).map(x=>x.trim()).filter(Boolean).length;
+    return n + (to ? to + copies : 0);
   }, 0);
   const sync = () => {
     const n = pick().length, a = addressCount();
@@ -838,7 +888,13 @@ function renderEmail(){
   };
   $('#subj').oninput = e => window.__subject = e.target.value;
   $('#body').oninput = e => window.__body = e.target.value;
-  $('#kind').onchange = e => window.__mailKind = e.target.value;
+  $('#kind').onchange = e => {
+    window.__mailKind = e.target.value;
+    /* swap the wording too, unless it has been edited by hand */
+    const untouched = D.templates.some(t => t.subject === window.__subject && t.body === window.__body);
+    const t = D.templates.find(x => x.key === e.target.value);
+    if(untouched && t){ window.__subject = t.subject; window.__body = t.body; window.__mailTo = pick(); renderEmail(); }
+  };
 
   $$('#p-email [data-pick]').forEach(b => b.onclick = () => {
     const mode = b.dataset.pick;
@@ -896,13 +952,29 @@ async function send(){
              : kind === 'reminder' ? 'reminders' : 'emails';
   if(!confirm('Send ' + what + ' to ' + ids.length + ' part' + (ids.length===1?'y':'ies') + '?')) return;
 
-  const btn = $('#send'); btn.disabled = true; btn.textContent = 'Sending…';
+  const btn = $('#send'); btn.disabled = true;
+  const subject = $('#subj').value, body = $('#body').value, resend = $('#resend').checked;
+  const j = {sent:[], skipped:[], failed:[]};
+  let stopped = '';
   try{
-    const j = await api('admin.send', {kind, partyIds: ids, subject: $('#subj').value, body: $('#body').value});
+    /* A few parties at a time: guests cannot RSVP while a send is running, so
+       each request is kept short and they slip in between. */
+    for(let i=0; i<ids.length; i+=4){
+      btn.textContent = 'Sending ' + Math.min(i+4, ids.length) + ' of ' + ids.length + '…';
+      try{
+        const r = await api('admin.send', {kind, resend, subject, body, partyIds: ids.slice(i, i+4)});
+        ['sent','skipped','failed'].forEach(k => j[k].push(...r[k]));
+      }catch(e){
+        stopped = e.message + ' We stopped there. Up to four parties may or may not have received theirs: press ' +
+          'Reload from sheet on the first tab and check who is marked as sent before sending again.';
+        break;
+      }
+    }
     $('#sendOut').innerHTML =
       (j.sent.length    ? `<div class="notice ok"><strong>Sent to ${j.sent.length}.</strong><br>${h(j.sent.join(', '))}</div>` : '') +
       (j.skipped.length ? `<div class="notice"><strong>Skipped ${j.skipped.length}.</strong><br>${h(j.skipped.join(', '))}</div>` : '') +
-      (j.failed.length  ? `<div class="notice error"><strong>Failed ${j.failed.length}.</strong><br>${h(j.failed.join(', '))}</div>` : '');
+      (j.failed.length  ? `<div class="notice error"><strong>Failed ${j.failed.length}.</strong><br>${h(j.failed.join(', '))}</div>` : '') +
+      (stopped ? `<div class="notice error">${h(stopped)}</div>` : '');
     toast('Sent to ' + j.sent.length);
   }catch(e){
     $('#sendOut').innerHTML = '<div class="notice error">'+h(e.message)+'</div>';
@@ -927,7 +999,7 @@ function renderContent(){
           <th>Location</th><th>Note</th><th>Tags</th><th style="width:70px">Show</th><th></th></tr></thead>
         <tbody>${D.schedule.map(rowSchedule).join('')}</tbody>
       </table>
-      <p class="a-note" style="margin-top:.8rem">Times are 24 hour, so 15:30 is 3:30pm. Tags are comma separated and show as small pills.</p>
+      <p class="a-note" style="margin-top:.8rem">Times like 15:30 or 3:30pm both work. Tags are comma separated and show as small pills.</p>
       <p class="a-note" style="margin-top:.6rem">Saving here updates the schedule on the website straight away, and
         every calendar entry a guest saves from that moment on carries the new times. Anyone who already added the
         old times keeps them &mdash; a calendar entry is a copy, not a subscription &mdash; so if a time really moves,
@@ -1063,7 +1135,11 @@ function renderSettings(){
     const cfg = Array.from(document.querySelectorAll('#t-cfg tbody tr')).map(tr => ({
       key: tr.querySelector('[data-k]').value, value: tr.querySelector('[data-v]').value
     }));
-    await run(() => api('admin.saveConfig', {config: cfg}), 'Settings saved');
+    /* only what changed, so an untouched setting is never rewritten */
+    const was = new Map(D.config.map(c => [c.key, c.value]));
+    const changed = cfg.filter(c => was.get(c.key) !== c.value);
+    if(!changed.length) return toast('Nothing to save');
+    await run(() => api('admin.saveConfig', {config: changed}), 'Settings saved');
   };
 }
 

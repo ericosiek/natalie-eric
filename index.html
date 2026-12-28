@@ -198,7 +198,7 @@
         </p>
       </div>
       <div class="map">
-        <iframe title="Map to Riverway Clubhouse" loading="lazy" referrerpolicy="no-referrer-when-downgrade"
+        <iframe title="Map to Riverway Clubhouse" loading="lazy" referrerpolicy="origin"
                 src="https://www.google.com/maps?q=Riverway%20Clubhouse%2C%209001%20Bill%20Fox%20Way%2C%20Burnaby%2C%20BC%20V5J%205J3&amp;output=embed"></iframe>
       </div>
     </div>
@@ -763,7 +763,9 @@ const RSVP = {
     const qs = new URLSearchParams(location.search);
     try{ localStorage.removeItem("ne_token"); }catch(e){}
     this.token = qs.get("i") || qs.get("p") || qs.get("party")
-              || sessionStorage.getItem("ne_token") || null;
+              || null;
+    /* some in-app browsers refuse storage outright; the page works without it */
+    try{ this.token = this.token || sessionStorage.getItem("ne_token"); }catch(e){}
     if(!this.token) return;
     try{ sessionStorage.setItem("ne_token", this.token); }catch(e){}
     /* the name we showed last time, so a return visit is personal instantly */
@@ -771,7 +773,7 @@ const RSVP = {
       const seen = sessionStorage.getItem("ne_label_" + this.token);
       if(seen) this.showLabel(seen);
     }catch(e){}
-    this._first = this.get({action:"party", token:this.token}).catch(e => ({ok:false, error:String(e)}));
+    this._first = this.get({action:"party", token:this.token}).catch(() => null);
   },
 
   showLabel(label){
@@ -796,7 +798,8 @@ const RSVP = {
     try{
       /* the request begin() already started, if it is still the same token */
       const inflight = this._first; this._first = null;
-      const res = await (inflight || this.get({action:"party", token:this.token}));
+      const res = (inflight && await inflight) || await this.get({action:"party", token:this.token});
+      if(res.busy) throw new Error(res.error);
       if(!res.ok){ this.renderLookup(res.error || "We couldn't find that invitation link."); return; }
       this.party = res.party;
       this.cfg   = res.site || res.config || {};
@@ -861,7 +864,7 @@ const RSVP = {
         const r = await this.get({action:"find", q});
         if(!r.ok || !r.matches || !r.matches.length){
           $("#lkOut").innerHTML = '<div class="notice">We couldn’t find that name on our list. '+
-            'Try the spelling on your invitation, or email us at <a href="mailto:'+CONFIG.email+'">'+CONFIG.email+'</a>.</div>';
+            'Try your last name as it is on your invitation, or email us at <a href="mailto:'+CONFIG.email+'">'+CONFIG.email+'</a>.</div>';
           return;
         }
         $("#lkOut").innerHTML =
@@ -938,7 +941,7 @@ const RSVP = {
           <div class="guest-row${g.attending?" answered":""}" data-i="${i}">
             <div class="guest-name">${esc(g.name)}</div>
             <div class="guest-sub">Will you be joining us?</div>
-            <div class="choice">
+            <div class="choice" role="radiogroup" aria-label="${esc(g.name)}: will you be joining us?">
               <input type="radio" id="y${i}" name="a${i}" value="yes" ${g.attending==="yes"?"checked":""}>
               <label for="y${i}">Joyfully Accepts</label>
               <input type="radio" id="n${i}" name="a${i}" value="no" ${g.attending==="no"?"checked":""}>
@@ -951,7 +954,7 @@ const RSVP = {
                   <option value="">Please select&hellip;</option>${scopeOpts}
                 </select>
               </div>
-              <div class="field" style="margin-bottom:.9rem">
+              <div class="field" id="mf${i}" style="margin-bottom:.9rem">
                 <label class="lab" for="m${i}">Meal choice</label>
                 <select id="m${i}">
                   <option value="">Please select&hellip;</option>${mealOpts}
@@ -965,8 +968,9 @@ const RSVP = {
           </div>`).join("")+
         '<div class="field" style="margin-top:1.6rem"><label class="lab" for="note">A note for us <span style="text-transform:none;letter-spacing:0">(optional)</span></label>'+
         '<textarea id="note" placeholder="Song requests, travel plans, anything at all">'+esc(p.note||"")+'</textarea></div>'+
-        '<div class="field"><label class="lab" for="cemail">Email for your confirmation <span style="text-transform:none;letter-spacing:0">(optional)</span></label>'+
-        '<input type="email" id="cemail" value="'+esc(p.email||"")+'" autocomplete="email" placeholder="you@example.com"></div>'+
+        (p.hasEmail ? '' :
+        '<div class="field"><label class="lab" for="cemail">Best email to reach you <span style="text-transform:none;letter-spacing:0">(optional)</span></label>'+
+        '<input type="email" id="cemail" value="'+esc(p.email||"")+'" autocomplete="email" placeholder="you@example.com"></div>')+
         '<div id="formErr"></div>'+
         '<button type="submit" class="btn wide" id="submitBtn">'+(p.responded?"Update our response":"Send our response")+'</button>'+
       '</form>'+
@@ -1005,6 +1009,15 @@ const RSVP = {
     $$("#rsvpForm input, #rsvpForm select, #rsvpForm textarea").forEach(el=>{
       el.addEventListener("input", keep);
       el.addEventListener("change", keep);
+    });
+
+    /* dinner is at the reception, so nobody at the ceremony only is asked
+       to choose a meal */
+    p.guests.forEach((g,i)=>{
+      const s = $("#s"+i), f = $("#mf"+i);
+      const sync = ()=>{ if(s && f) f.hidden = s.value === CONFIG.scopes[2]; };
+      if(s) s.addEventListener("change", sync);
+      sync();
     });
 
     /* show/hide meal block */
@@ -1048,6 +1061,7 @@ const RSVP = {
   async submit(){
     const p = this.party;
     const guests = [], missing = [];
+    let answered = 0;
 
     /* Anyone left blank is simply left alone — their row on the sheet is not
        touched, so a party can reply for one person now and the rest later. */
@@ -1055,16 +1069,24 @@ const RSVP = {
       const sel = document.querySelector('input[name="a'+i+'"]:checked');
       if(!sel) return;
       const attending = sel.value;
-      const meal  = attending==="yes" ? ($("#m"+i)||{}).value || "" : "";
       const scope = attending==="yes" ? ($("#s"+i)||{}).value || "" : "";
+      const eats  = attending==="yes" && scope !== CONFIG.scopes[2];
+      const meal  = eats ? ($("#m"+i)||{}).value || "" : "";
       if(attending==="yes" && !scope){ missing.push(g.name+": please choose which parts you're joining"); return; }
-      if(attending==="yes" && !meal){ missing.push(g.name+": please choose a meal"); return; }
-      guests.push({ id:g.id, attending, meal, scope,
-                    diet: attending==="yes" ? (($("#d"+i)||{}).value||"").trim() : "" });
+      if(eats && !meal){ missing.push(g.name+": please choose a meal"); return; }
+      const diet = attending==="yes" ? (($("#d"+i)||{}).value||"").trim() : "";
+      answered++;
+      /* Send only what this person changed. Two people in one party can have
+         the page open at once, and neither should undo the other's answers. */
+      if(attending===g.attending && meal===(g.meal||"") && scope===(g.scope||"") && diet===(g.diet||"")) return;
+      guests.push({ id:g.id, attending, meal, scope, diet });
     });
+    const note  = (($("#note")||{}).value || "").trim();
+    const noteChanged = note !== (p.note||"").trim();
+    const email = (($("#cemail")||{}).value || "").trim();
 
     const err = $("#formErr");
-    if(!guests.length && !($("#note")||{}).value && !($("#cemail")||{}).value){
+    if(!answered && !missing.length && !noteChanged && !email){
       err.innerHTML = '<div class="notice error"><strong>Nothing to send yet.</strong><br>'+
         'Answer for at least one person and we’ll save it. You can come back for the rest.</div>';
       err.scrollIntoView({behavior:"smooth", block:"center"});
@@ -1076,15 +1098,21 @@ const RSVP = {
       err.scrollIntoView({behavior:"smooth", block:"center"});
       return;
     }
+    if(email && !/^[^\s@,;<>"]+@[^\s@,;<>"]+\.[^\s@,;<>".]{2,}$/.test(email)){
+      err.innerHTML = '<div class="notice error"><strong>Almost there.</strong><br>That email address doesn’t look quite right.</div>';
+      err.scrollIntoView({behavior:"smooth", block:"center"});
+      return;
+    }
     err.innerHTML = "";
+    /* pressed Update without changing anything: it is all saved already */
+    if(!guests.length && !noteChanged && !email){ this.clearDraft(); this.renderThanks(); return; }
 
     const btn = $("#submitBtn");
     btn.disabled = true; btn.textContent = "Sending…";
     try{
       const res = await this.post({
-        action:"rsvp", token:this.token, guests,
-        note:  ($("#note")  ||{}).value || "",
-        email: ($("#cemail")||{}).value || ""
+        action:"rsvp", token:this.token, guests, email,
+        note: noteChanged ? note : undefined
       });
       if(!res.ok){
         btn.disabled=false; btn.textContent="Try again";
@@ -1104,14 +1132,16 @@ const RSVP = {
   },
 
   renderThanks(){
-    const any = this.party.guests.some(g=>g.attending==="yes");
+    const any  = this.party.guests.some(g=>g.attending==="yes");
+    const none = !any && this.party.guests.some(g=>g.attending==="no");
     this.panel.innerHTML =
       '<div class="center" style="padding:1rem 0 .5rem">'+
         '<div class="rule tight"><i></i></div>'+
-        '<h3 style="margin-bottom:.7rem">'+(any?"Thank you. We can’t wait to see you.":"Thank you for letting us know.")+'</h3>'+
+        '<h3 style="margin-bottom:.7rem">'+(any?"Thank you. We can’t wait to see you.":none?"Thank you for letting us know.":"Thank you.")+'</h3>'+
         '<p style="color:var(--ink-soft);max-width:46ch;margin:0 auto 1.4rem">'+
           (any ? "We’ve got your reply."
-               : "We’re sorry you can’t make it, and we’ll be thinking of you.")+
+               : none ? "We’re sorry you can’t make it, and we’ll be thinking of you."
+               : "We’ve got your message. Come back to this link whenever you’re ready to RSVP.")+
         '</p>'+
       '</div>'+
       this.summaryHtml()+
@@ -1196,7 +1226,7 @@ const INV = {
   leave(){
     const ov = $("#invitation");
     if(!ov || ov.classList.contains("gone")) return;
-    localStorage.setItem("ne_opened","1");
+    try{ localStorage.setItem("ne_opened","1"); }catch(e){}
     document.body.style.overflow = "";
     if(REDUCED){ ov.classList.add("gone"); return; }
     this.state("leaving");
@@ -1282,7 +1312,8 @@ function showInvitation(){ INV.reset(); }
 
 function initInvitation(){
   const ov = $("#invitation"), btn = $("#openInvite");
-  const seen = localStorage.getItem("ne_opened") === "1";
+  let seen = false;
+  try{ seen = localStorage.getItem("ne_opened") === "1"; }catch(e){}
   const deepLink = location.hash && location.hash !== "#welcome";
 
   btn.addEventListener("click", ()=>{
