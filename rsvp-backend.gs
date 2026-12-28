@@ -119,15 +119,15 @@ function doPost(e){
     switch(a){
       case 'admin.data':        ensureSchema(); assertColumns(); adoptSheetEdits(); return json({ok:true, data:adminData(b.light)});
       case 'admin.log':         return json({ok:true, log:readLog()});
-      case 'admin.saveGuest':   return json(adminSaveGuest(b));
-      case 'admin.deleteGuest': return json(adminDeleteGuest(b));
-      case 'admin.saveParty':   return json(adminSaveParty(b));
-      case 'admin.savePartyBundle': return json(adminSavePartyBundle(b));
-      case 'admin.deleteParty': return json(adminDeleteParty(b));
+      case 'admin.saveGuest':   return json(portalEdit(adminSaveGuest, b));
+      case 'admin.deleteGuest': return json(portalEdit(adminDeleteGuest, b));
+      case 'admin.saveParty':   return json(portalEdit(adminSaveParty, b));
+      case 'admin.savePartyBundle': return json(portalEdit(adminSavePartyBundle, b));
+      case 'admin.deleteParty': return json(portalEdit(adminDeleteParty, b));
       case 'admin.saveRows':    return json(adminSaveRows(b));
       case 'admin.saveConfig':  return json(adminSaveConfig(b));
       case 'admin.preview':     return json({ok:true, html:renderEmail(b.subject, b.body, previewParty(b.partyId))});
-      case 'admin.send':        return json(adminSend(b));
+      case 'admin.send':        adoptSheetEdits(); return json(adminSend(b));
       case 'admin.logout':      return json(logout(b));
       default:                  return json({ok:false, error:'Unknown action'});
     }
@@ -136,6 +136,13 @@ function doPost(e){
   }finally{
     try{ lock.releaseLock(); }catch(_){}
   }
+}
+
+/* Corrections waiting in the sheet go through first, then the portal's edit,
+   whose own choice of address and name stands. */
+function portalEdit(save, b){
+  carryCorrections();
+  try{ return save(b); } finally { rememberGuests(); }
 }
 
 function json(o){
@@ -231,8 +238,14 @@ function rows(name){
 function pad(v){
   if(v === '' || v === null || v === undefined) return '';
   var s = String(v).trim();
-  return /^\d+$/.test(s) ? ('0000'+s).slice(-4) : s;
+  if(!/^\d+$/.test(s)) return s;
+  var n = s.replace(/^0+(?=\d)/, '');
+  return n.length > 4 ? n : ('0000'+n).slice(-4);     /* 10001 is not party 0001 */
 }
+/* A number a household can actually have: 1 to 9999. */
+function isPartyNo(id){ return /^(?!0000)\d{4}$/.test(id); }
+/* The heading row, pasted in along with the guests. */
+function isHeading(g){ return normName(g[G.FIRST]) === 'first name' || normName(g[G.LAST]) === 'last name'; }
 function normAttend(v){
   var s = String(v||'').trim().toLowerCase();
   if(s === 'yes' || s === 'y' || s === 'true'  || s === 'attending') return 'yes';
@@ -596,10 +609,14 @@ function findParties(q){
 
   /* whole-name matches first, so the limit below never hides one behind partials */
   var exact = [], partial = [], rules = rsvpRules();
+  /* "closed" is said to everyone once RSVPs are over, whatever name they type,
+     or to a household that was invited. Someone not invited yet is simply not
+     found, as before. */
+  var over = !rules.master || (/^\d{4}-\d{2}-\d{2}$/.test(rules.deadline) && rules.today > rules.deadline);
   parties.forEach(function(r){
     var id = pad(r[P.PARTY]);
     if(!hit[id] || !r[P.TOKEN]) return;
-    if(closedBecause(r, rules)) return;
+    if(closedBecause(r, rules)){ if(r[P.SENT]) over = true; return; }
     (hit[id] === 2 ? exact : partial).push({
       code:    String(r[P.TOKEN]),
       label:   partyLabel(r[P.NAME], id, inParty[id] || []),
@@ -608,7 +625,7 @@ function findParties(q){
     });
   });
   var all = exact.concat(partial);
-  return {ok:true, matches: all.slice(0, 12), more: all.length > 12};
+  return {ok:true, matches: all.slice(0, 12), more: all.length > 12, closed: over && !all.length};
 }
 
 /* ==========================================================================
@@ -847,6 +864,9 @@ function notifyOptions(to){
    link. New parties come in CLOSED, exactly like ones made in the portal, so
    a hand-typed row can never leak into an earlier invite wave.
 
+   A guest with no usable party number is left alone and reported, never
+   guessed at: a wrong guess would split a family or join two strangers.
+
    It only writes when something is actually missing, so the normal case
    costs one read and nothing else.
    ========================================================================== */
@@ -855,24 +875,16 @@ function adoptSheetEdits(){
 
   /* --- guests: fill in ids, remember which parties are referenced --- */
   var gs = sheet(SH.GUESTS), gv = rows(SH.GUESTS), referenced = {}, gids = {}, home = {};
-  var known = {}, taken = {}, setParty = {}, setGid = {};
-  rows(SH.PARTIES).forEach(function(r){ var k = pad(r[P.PARTY]); if(k) known[k] = taken[k] = true; });
-  gv.forEach(function(r){ var k = pad(r[G.PARTY]); if(k) taken[k] = true; });
-  var nextFree = 1;
+  var known = {}, setParty = {}, setGid = {};
+  rows(SH.PARTIES).forEach(function(r){ var k = pad(r[P.PARTY]); if(k) known[k] = true; });
   for(var i=0;i<gv.length;i++){
     var r = gv[i], row = i+2;
     var name = (String(r[G.FIRST]||'').trim()+' '+String(r[G.LAST]||'').trim()).trim();
     if(!name) continue;
 
     var party = pad(r[G.PARTY]);
-    if(!party){
-      /* a guest typed with no party number gets one of their own */
-      do { party = ('0000' + nextFree++).slice(-4); } while(taken[party]);
-      taken[party] = true;
-      setParty[row] = party;
-    } else if(String(r[G.PARTY]) !== party){
-      setParty[row] = party;                                              /* 1 -> 0001 */
-    }
+    if(!isPartyNo(party) || isHeading(r)) continue;                       /* see unplacedGuests */
+    if(String(r[G.PARTY]) !== party) setParty[row] = party;               /* 1 -> 0001 */
     referenced[party] = true;
     (home[party] = home[party] || []).push(r);
 
@@ -890,7 +902,8 @@ function adoptSheetEdits(){
   for(var key in referenced){ if(!known[key]) fresh.push(key); }
   if(fresh.length){ addParties(fresh, home); wrote = true; }
 
-  /* --- parties: finish the incomplete ones --- */
+  /* --- parties: carry over corrections, then finish the incomplete ones --- */
+  if(carryCorrections(home)) wrote = true;
   var ps = sheet(SH.PARTIES), pv = rows(SH.PARTIES), used = {};
   for(var j=0;j<pv.length;j++){
     var pr = pv[j], prow = j+2;
@@ -978,9 +991,134 @@ function addParties(ids, home){
   s.getRange(row, 1, n, 6).setValues(main);               /* closed until invited */
   s.getRange(row, P.EMAILS+1, n, 1).setNumberFormat('@').setValues(mails);
 }
+/* Every address in a cell, however they are separated. */
+function emailsIn(v){
+  return String(v||'').split(/[,;\s\/<>]+/).filter(function(e, i, a){ return validEmail(e) && a.indexOf(e) === i; });
+}
 function guestEmails(list){
-  return (list || []).map(function(g){ return String(g[G.EMAIL]||'').trim(); })
-    .filter(function(e, i, a){ return validEmail(e) && a.indexOf(e) === i; }).join(', ');
+  var all = [];
+  (list || []).forEach(function(g){ all = all.concat(emailsIn(g[G.EMAIL])); });
+  return all.filter(function(e, i, a){ return a.indexOf(e) === i; }).join(', ');
+}
+
+/* ==========================================================================
+   CORRECTIONS TYPED INTO THE GUESTS TAB
+   Invitations go to the addresses on the party, which start as a copy of its
+   guests'. So that a correction in the Guests tab reaches the party, the
+   script remembers (as short fingerprints, not addresses) what each party's
+   guests had last time, and passes on only what has changed since. An address
+   or a name somebody chose for the party themselves is left alone.
+   ========================================================================== */
+function fingerprint(v){
+  return Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.MD5,
+    String(v||'').trim().toLowerCase(), Utilities.Charset.UTF_8)).slice(0,8);
+}
+function readSeen(){
+  try{
+    var out = '', n = Number(props().getProperty('SEEN_N') || 0);
+    for(var i=0;i<n;i++) out += props().getProperty('SEEN_' + i) || '';
+    return JSON.parse(out || '{}') || {};
+  }catch(e){ return {}; }
+}
+function writeSeen(seen){
+  var text = JSON.stringify(seen), had = Number(props().getProperty('SEEN_N') || 0), n = 0;
+  for(;n*8000 < text.length;n++) props().setProperty('SEEN_' + n, text.slice(n*8000, (n+1)*8000));
+  props().setProperty('SEEN_N', String(n));
+  for(var i=n;i<had;i++) props().deleteProperty('SEEN_' + i);
+}
+function guestsByParty(){
+  var home = {};
+  rows(SH.GUESTS).forEach(function(g){
+    var id = pad(g[G.PARTY]);
+    if(plainName(g) && isPartyNo(id) && !isHeading(g)) (home[id] = home[id] || []).push(g);
+  });
+  return home;
+}
+function seenNow(home){
+  var out = {};
+  for(var id in home) out[id] = { e: emailsIn(guestEmails(home[id])).map(fingerprint), n: fingerprint(householdName(home[id])) };
+  return out;
+}
+/* After an edit in the portal, which sets the party's own address and name
+   itself, so there is nothing left to pass on. */
+function rememberGuests(){ writeSeen(seenNow(guestsByParty())); }
+
+function carryCorrections(home){
+  home = home || guestsByParty();
+  var was = readSeen(), now = seenNow(home), ps = sheet(SH.PARTIES), wrote = false;
+  rows(SH.PARTIES).forEach(function(r, i){
+    var id = pad(r[P.PARTY]), old = was[id], mine = home[id] || [];
+    if(!id || !old) return;
+
+    var fresh = emailsIn(guestEmails(mine)), marks = fresh.map(fingerprint);
+    var have = String(r[P.EMAILS]||'').split(/[,;]/).map(function(x){ return x.trim(); }).filter(String);
+    var next = have.filter(function(e){
+      var f = fingerprint(e);
+      return old.e.indexOf(f) === -1 || marks.indexOf(f) !== -1;
+    });
+    fresh.forEach(function(e, k){
+      if(old.e.indexOf(marks[k]) === -1 && !next.some(function(x){ return x.toLowerCase() === e.toLowerCase(); })) next.push(e);
+    });
+    if(next.join(', ') !== have.join(', ')){
+      ps.getRange(i+2, P.EMAILS+1).setNumberFormat('@').setValue(next.join(', '));
+      logChange(id, '', 'Email', have.join(', ') || '(none)', next.join(', ') || '(none)', 'sheet');
+      wrote = true;
+    }
+
+    /* the name too, if it was ours and this looks like the same people */
+    var name = String(r[P.NAME]||'').trim(), better = householdName(mine);
+    if(better && better !== name && fingerprint(name) === old.n){
+      if(samePeople(name, mine)){
+        ps.getRange(i+2, P.NAME+1).setNumberFormat('@').setValue(better);
+        logChange(id, '', 'Party name', name, better, 'sheet');
+        wrote = true;
+      } else now[id].n = old.n;
+    }
+  });
+  if(JSON.stringify(was) !== JSON.stringify(now)) writeSeen(now);
+  return wrote;
+}
+
+/* Is somebody in the old name still here, give or take a spelling slip? */
+function samePeople(name, guests){
+  var words = normName(name).split(' ');
+  return guests.some(function(g){
+    return normName(g[G.FIRST]).split(' ').some(function(f){
+      return f && words.some(function(w){ return f === w || (f.length > 2 && typos(f, w) <= (f.length > 5 ? 2 : 1)); });
+    });
+  });
+}
+function typos(a, b){
+  var row = [];
+  for(var j=0;j<=b.length;j++) row[j] = j;
+  for(var i=1;i<=a.length;i++){
+    var diag = row[0]; row[0] = i;
+    for(j=1;j<=b.length;j++){
+      var up = row[j];
+      row[j] = Math.min(up + 1, row[j-1] + 1, diag + (a.charAt(i-1) === b.charAt(j-1) ? 0 : 1));
+      diag = up;
+    }
+  }
+  return row[b.length];
+}
+
+/* Named rows the site cannot use yet, for the portal to point out. */
+function unplacedGuests(){
+  var out = [];
+  rows(SH.GUESTS).forEach(function(g, i){
+    if(!plainName(g)) return;
+    if(isHeading(g)) out.push({ row:i+2, name:plainName(g), why:'heading' });
+    else if(!isPartyNo(pad(g[G.PARTY]))) out.push({ row:i+2, name:plainName(g), why:pad(g[G.PARTY]) ? 'number' : 'blank' });
+  });
+  return out;
+}
+/* Guests with something in the Email column that is not an address. */
+function unreadableEmails(){
+  return rows(SH.GUESTS).filter(function(g){
+    return plainName(g) && !isHeading(g) && String(g[G.EMAIL]||'').split(/[,;\s\/<>]+/).some(function(e){
+      return e.indexOf('@') !== -1 && !validEmail(e); }) ||
+      plainName(g) && !isHeading(g) && String(g[G.EMAIL]||'').trim() && !emailsIn(g[G.EMAIL]).length;
+  }).map(function(g){ return { party:pad(g[G.PARTY]), name:plainName(g), email:String(g[G.EMAIL]).trim() }; });
 }
 
 /* ==========================================================================
@@ -1052,6 +1190,7 @@ function backUpAndClear(){
   g.getRange(2, 1, g.getMaxRows()-1, GUEST_COLS).clearContent();
   /* text, so "0012" keeps its zeros and "+1 604" is not taken for a sum */
   g.getRange(2, 1, g.getMaxRows()-1, G.PHONE+1).setNumberFormat('@');
+  writeSeen({});
   logChange('', '', 'Guest list', 'cleared', 'backup: ' + names[0], 'admin');
   SpreadsheetApp.flush();
   return names;
@@ -1086,16 +1225,6 @@ function readLog(){
   });
 }
 
-function nextPartyId(extra){
-  var used = {};
-  rows(SH.PARTIES).forEach(function(r){ var p = pad(r[P.PARTY]); if(p) used[p] = true; });
-  rows(SH.GUESTS).forEach(function(r){ var p = pad(r[G.PARTY]); if(p) used[p] = true; });
-  for(var k in (extra||{})) used[k] = true;
-  var n = 1, id;
-  do { id = ('0000'+n).slice(-4); n++; } while(used[id]);
-  return id;
-}
-
 /* adminData(light) — light skips the change log, which is by far the biggest
    part of the payload and is only ever looked at on its own tab. */
 function adminData(light){
@@ -1107,7 +1236,8 @@ function adminData(light){
              meal:String(r[G.MEAL]||''), scope:normScope(r[G.SCOPE]), diet:String(r[G.DIET]||''),
              updated: r[G.UPDATED] ? new Date(r[G.UPDATED]).toISOString() : '',
              id:String(r[G.GID]||''), notes:String(r[G.NOTES]||'') };
-  }).filter(function(g){ return g.first || g.last || g.email || g.phone || g.id; });
+  }).filter(function(g){ return isPartyNo(g.party) && (g.first || g.last || g.email || g.phone || g.id) &&
+                                normName(g.first) !== 'first name'; });
 
   var parties = rows(SH.PARTIES).map(function(r, i){
     return { row:i+2, party:pad(r[P.PARTY]), name:String(r[P.NAME]||''),
@@ -1130,6 +1260,8 @@ function adminData(light){
     guests:   guests,
     parties:  parties,
     mixed:    mixedParties(guests, parties),
+    unplaced: unplacedGuests(),
+    badEmails: unreadableEmails(),
     log:      log,      /* null when light; the Change log tab asks for it */
     schedule: rows(SH.SCHEDULE).map(function(r,i){
                 return { row:i+2, order:r[0], start:hhmm(r[1]), end:hhmm(r[2]),
@@ -1184,13 +1316,12 @@ function guestProblem(g){
 }
 /* When a guest moves house their address goes with them, unless someone still
    in the old party uses it too. */
-function moveEmail(email, from, to){
-  email = String(email||'').trim();
-  if(!email) return;
+function moveEmail(cell, from, to){ emailsIn(cell).forEach(function(e){ moveOneEmail(e, from, to); }); }
+function moveOneEmail(email, from, to){
   var low = email.toLowerCase(), s = sheet(SH.PARTIES);
   var split = function(v){ return String(v||'').split(/[,;]/).map(function(x){ return x.trim(); }).filter(String); };
   var shared = rows(SH.GUESTS).some(function(r){
-    return pad(r[G.PARTY]) === from && String(r[G.EMAIL]||'').trim().toLowerCase() === low; });
+    return pad(r[G.PARTY]) === from && emailsIn(r[G.EMAIL]).some(function(e){ return e.toLowerCase() === low; }); });
   var a = partyRowById(from), b = partyRowById(to);
   if(a && !shared){
     var ca = s.getRange(a, P.EMAILS+1);
@@ -1613,7 +1744,7 @@ function partyForMail(row){
              return tok ? siteUrl() + '/?i=' + tok : siteUrl();
            })(),
     deadline: prettyDate(pv[P.DEADLINE] || cfg('RSVP Deadline','')),
-    emails: String(pv[P.EMAILS]||'').split(/[,;]/).map(function(x){return x.trim();}).filter(validEmail)
+    emails: emailsIn(pv[P.EMAILS])
   };
 }
 

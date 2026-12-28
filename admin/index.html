@@ -436,7 +436,15 @@ function renderGuests(){
   const list = matchingParties();
 
   const mixed = (D.mixed||[]).map(id => D.parties.find(p => p.party === id)).filter(Boolean);
+  const unplaced = D.unplaced||[], badEmails = D.badEmails||[];
+  const listed = a => a.slice(0,8).join(', ') + (a.length > 8 ? ' and '+(a.length-8)+' more' : '');
+  const why = {blank:'no party number', number:'party number must be 1 to 9999', heading:'looks like a heading row, delete it'};
   $('#p-guests').innerHTML = `
+    ${unplaced.length ? `<div class="notice error" id="unplaced" style="margin:0 0 1.4rem"><strong>Not on the list yet:</strong>
+      ${listed(unplaced.map(u => h(u.name)+' (row '+u.row+', '+why[u.why]+')'))}.
+      Fix the Party column in the Guests tab, using the same number for everyone in a household, then press Reload from sheet.</div>` : ''}
+    ${badEmails.length ? `<div class="notice error" id="badEmails" style="margin:0 0 1.4rem"><strong>Email address to check:</strong>
+      ${listed(badEmails.map(b => h(b.name)+' ('+h(b.email)+')'))}.</div>` : ''}
     ${mixed.length ? `<div class="notice" id="mixed" style="margin:0 0 1.4rem"><strong>Check before you send:</strong>
       the saved name doesn't match the guests in ${mixed.map(p => h(p.party)+' ('+h(p.name)+')').join(', ')}.
       If you pasted a new list over an old one, old emails and replies may still be attached. If the name is right, ignore this.</div>` : ''}
@@ -818,7 +826,7 @@ function renderEmail(){
             <button class="btn ghost tiny" data-pick="all">All</button>
             <button class="btn ghost tiny" data-pick="none">None</button>
             <button class="btn ghost tiny" data-pick="uninvited">Not yet invited</button>
-            <button class="btn ghost tiny" data-pick="noreply">Invited, no reply</button>
+            <button class="btn ghost tiny" data-pick="noreply">Invited, still to reply</button>
             <button class="btn ghost tiny" data-pick="unopened">Invited, never opened</button>
             <button class="btn ghost tiny" data-pick="attending">Attending</button>
             <button class="btn ghost tiny" data-pick="declined">Declined</button>
@@ -910,7 +918,8 @@ function renderEmail(){
         mode === 'all'       ? true :
         mode === 'none'      ? false :
         mode === 'uninvited' ? !p.sent :
-        mode === 'noreply'   ? (!!p.sent && !gs.some(g => g.attending)) :
+        /* anyone named who has not answered, even if someone else in the party has */
+        mode === 'noreply'   ? (!!p.sent && gs.some(g => (g.first || g.last) && !g.attending)) :
         /* sent, but the link has never been followed — the ones worth chasing
            on another channel, because their email may not have arrived */
         mode === 'unopened'  ? (!!p.sent && !p.opened) :

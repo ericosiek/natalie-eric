@@ -138,6 +138,13 @@ Then open the portal and press **Reload from sheet**. Anything missing is filled
 guest IDs, party rows for any party number that didn't have one, party names, the party's email
 addresses, link codes and invite links. A party number typed as `7` becomes `0007`.
 
+**Every guest needs a party number**, on every row, the same one for everyone in a household. Anyone
+without one is left off and listed at the top of the portal until you add it. Two addresses in one
+Email cell are fine, separated by a comma.
+
+Corrections to a name or email in the Guests tab carry through to the invitation. An address or party
+name you typed on the party itself is left as you set it.
+
 **Replacing the whole list?** Don't paste over the old one: old replies, email addresses and
 "already invited" marks would stay attached to the new names. In the sheet, choose
 **Wedding → Start a fresh guest list…** first. It saves a backup copy of both tabs, then empties them.
