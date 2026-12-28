@@ -534,8 +534,8 @@ function scheduleState(){
 }
 
 /* ==========================================================================
-   PUBLIC: find a party by last name
-   Returns every open party containing that surname, each with the full list
+   PUBLIC: find a party by name
+   Returns every open party with a matching guest, each with the full list
    of names in it, so a guest can pick the right household. Parties that are
    not open are invisible, which is also what keeps invite waves private:
    a guest who has not been invited yet simply is not found, and learns
@@ -543,8 +543,8 @@ function scheduleState(){
    ========================================================================== */
 
 function findParties(q){
-  /* The whole surname (or the full name), never a fragment: a fragment would
-     let anyone page through the guest list a few letters at a time. */
+  /* Partial names work on purpose, from two letters: the start of a first or
+     last name, or any part of the full name. */
   assertColumns();
   var needle = normName(q);
   if(needle.length < 2) return {ok:true, matches:[]};
@@ -564,30 +564,36 @@ function findParties(q){
 
   var hit = {};
   guests.forEach(function(g){
-    var last = normName(g[G.LAST]);
-    if(!last) return;
-    var full = (normName(g[G.FIRST]) + ' ' + last).trim();
+    var last  = normName(g[G.LAST]);
+    var first = normName(g[G.FIRST]);
+    var full  = (first + ' ' + last).trim();
+    if(!full) return;
     var tight = needle.replace(/ /g,'');
     /* "berg" finds "van der Berg" and "garcia" finds "García-López" */
     var part = needle.length > 2 && (' '+last+' ').indexOf(' '+needle+' ') !== -1;
+    var id = pad(g[G.PARTY]);
     if(part || tight === last.replace(/ /g,'') || tight === full.replace(/ /g,'')){
-      hit[pad(g[G.PARTY])] = true;
+      hit[id] = 2;
+    } else if(last.indexOf(needle) === 0 || first.indexOf(needle) === 0 ||
+              full.indexOf(needle) !== -1 || last.replace(/ /g,'').indexOf(tight) === 0){
+      hit[id] = hit[id] || 1;
     }
   });
 
-  var out = [], rules = rsvpRules();
+  /* whole-name matches first, so the limit below never hides one behind partials */
+  var exact = [], partial = [], rules = rsvpRules();
   parties.forEach(function(r){
     var id = pad(r[P.PARTY]);
     if(!hit[id] || !r[P.TOKEN]) return;
     if(closedBecause(r, rules)) return;
-    out.push({
+    (hit[id] === 2 ? exact : partial).push({
       code:    String(r[P.TOKEN]),
       label:   partyLabel(r[P.NAME], id, inParty[id] || []),
       invitee: formalNames(inParty[id] || []),
       members: members[id] || []
     });
   });
-  return {ok:true, matches: out.slice(0, 12)};
+  return {ok:true, matches: exact.concat(partial).slice(0, 12)};
 }
 
 /* ==========================================================================

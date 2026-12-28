@@ -121,10 +121,10 @@ which is deliberate: one person can RSVP for the household, and nobody needs a p
 means the links are worth sending directly to each party rather than posting anywhere public.
 
 Guests who lose the link are not stuck — the RSVP section lets them search their last name, and
-they pick their household from the results. It needs the whole last name; accents, hyphens and
-apostrophes do not matter. It only ever finds parties whose RSVP is **open**.
+they pick their household from the results. Part of a name is enough (two letters or more);
+accents, hyphens and apostrophes do not matter. It only ever finds parties whose RSVP is **open**.
 
-Anyone who knows a guest's last name can therefore open that household's RSVP. Every change is in
+Anyone who knows, or guesses, a guest's name can therefore open that household's RSVP. Every change is in
 the Change log and emailed to you, so an odd one can be spotted and put right.
 
 ---

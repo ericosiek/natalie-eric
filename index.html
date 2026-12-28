@@ -850,7 +850,7 @@ const RSVP = {
       '<p style="margin-bottom:1.5rem;color:var(--ink-soft)">Each invitation has its own link. If you still have '+
       'the email or message we sent, open the link in it and your party will load automatically.</p>'+
       '<div class="field"><label class="lab" for="lk">Or look yourself up by last name</label>'+
-      '<input type="text" id="lk" placeholder="Your full last name" autocomplete="family-name"></div>'+
+      '<input type="text" id="lk" placeholder="Last name" autocomplete="family-name"></div>'+
       '<button class="btn wide" id="lkGo">Find my invitation</button>'+
       '<div id="lkOut" style="margin-top:1.2rem"></div>'+
       '<p style="margin-top:1.6rem;font-size:.98rem;color:var(--ink-faint)">Can’t find it? Email us at '+
@@ -864,7 +864,7 @@ const RSVP = {
         const r = await this.get({action:"find", q});
         if(!r.ok || !r.matches || !r.matches.length){
           $("#lkOut").innerHTML = '<div class="notice">We couldn’t find that name on our list. '+
-            'Type your whole last name as it is on your invitation, or email us at <a href="mailto:'+CONFIG.email+'">'+CONFIG.email+'</a>.</div>';
+            'Try your last name as it is on your invitation, or email us at <a href="mailto:'+CONFIG.email+'">'+CONFIG.email+'</a>.</div>';
           return;
         }
         $("#lkOut").innerHTML =
