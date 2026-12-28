@@ -490,27 +490,36 @@ function closeCalMenu(){ if(openMenu){ openMenu.remove(); openMenu=null; } }
 document.addEventListener("click", e=>{ if(openMenu && !openMenu.contains(e.target)) closeCalMenu(); });
 document.addEventListener("keydown", e=>{ if(e.key==="Escape") closeCalMenu(); });
 
-/* Which single event a "whole schedule" web-calendar link should carry.
-   Google and Outlook.com each take one event at a time, so rather than firing
-   off a stack of tabs it adds the ceremony, which is the one everybody wants. */
-function headlineEvent(events){
-  return events.find(e => /ceremony/i.test(e.title) && !/tea/i.test(e.title))
-      || events[1] || events[0];
+/* What "the full schedule" means for a guest: everything except the parts the
+   schedule itself marks as being for some people only ("Family and bridal
+   party only."). Those keep their own button for the people they are for. */
+function guestSchedule(){
+  const open = SCHEDULE.filter(e => !/\b(family|party|parents|relatives)\b[^.]*\bonly\b|\bonly\b[^.]*\b(family|bridal party|wedding party)\b/i
+                                      .test([e.title, e.note].concat(e.tags).join(". ")));
+  return open.length ? open : SCHEDULE.slice();
+}
+/* Google and Outlook.com each take one entry at a time, so there the day goes
+   in as a single entry, first arrival to last dance, with the times inside. */
+function wholeDay(events){
+  const list = events.slice().sort((a,b)=> evDate(a.start) - evDate(b.start));
+  const last = list.reduce((a,b)=> evEnd(b) > evEnd(a) ? b : a);
+  return { key:"day", title:"Wedding", start:list[0].start, end:last.end, place:list[0].place || "", tags:[],
+           note:list.map(e => fmtTime(e.start)+" "+e.title+(e.note ? " ("+e.note.replace(/\.$/,"")+")" : "")).join("\n") };
 }
 
 function calMenu(anchor, events, label, opts){
   closeCalMenu();
   opts = opts || {};
-  const one = events.length === 1 ? events[0] : headlineEvent(events);
+  const one = events.length === 1 ? events[0] : wholeDay(events);
   const m = document.createElement("div");
   m.className = "cal-menu";
   m.innerHTML =
     '<button data-a="apple"><b>Apple Calendar</b><i>'+
       (events.length===1 ? "and the Outlook app" : "the whole day, in one file")+'</i></button>'+
     '<button data-a="google"><b>Google Calendar</b><i>'+
-      (events.length===1 ? "opens ready to save" : esc(one.title))+'</i></button>'+
+      (events.length===1 ? "opens ready to save" : "the whole day, as one entry")+'</i></button>'+
     '<button data-a="outlook"><b>Outlook.com</b><i>'+
-      (events.length===1 ? "opens ready to save" : esc(one.title))+'</i></button>';
+      (events.length===1 ? "opens ready to save" : "the whole day, as one entry")+'</i></button>';
   document.body.appendChild(m);
   const r = anchor.getBoundingClientRect();
   const w = m.offsetWidth, h = m.offsetHeight;
@@ -560,7 +569,7 @@ function renderSchedule(){
      the sheet's copy arrives and a second listener would fire twice */
   $("#addAll").onclick = e=>{
     e.stopPropagation();
-    calMenu($("#addAll"), SCHEDULE, "natalie-eric-wedding", {all:true});
+    calMenu($("#addAll"), guestSchedule(), "natalie-eric-wedding", {all:true});
   };
 }
 
@@ -862,7 +871,13 @@ const RSVP = {
       $("#lkOut").innerHTML = '<div class="spinner"></div>';
       try{
         const r = await this.get({action:"find", q});
-        if(!r.ok || !r.matches || !r.matches.length){
+        if(!r.ok) throw new Error(r.error || "lookup failed");
+        if(r.closed){
+          $("#lkOut").innerHTML = '<div class="notice">RSVPs are now closed. If you still need to reply or change something, '+
+            'email us at <a href="mailto:'+CONFIG.email+'">'+CONFIG.email+'</a> and we’ll help.</div>';
+          return;
+        }
+        if(!r.matches || !r.matches.length){
           $("#lkOut").innerHTML = '<div class="notice">We couldn’t find that name on our list. '+
             'Try your last name as it is on your invitation, or email us at <a href="mailto:'+CONFIG.email+'">'+CONFIG.email+'</a>.</div>';
           return;
@@ -1152,7 +1167,7 @@ const RSVP = {
 
     $("#editAgain").addEventListener("click", ()=> this.renderForm());
     const tc = $("#thxCal");
-    if(tc) tc.addEventListener("click", e=>{ e.stopPropagation(); calMenu(tc, SCHEDULE, "natalie-eric-wedding", {all:true}); });
+    if(tc) tc.addEventListener("click", e=>{ e.stopPropagation(); calMenu(tc, guestSchedule(), "natalie-eric-wedding", {all:true}); });
     this.wireNotYou();
   },
 
