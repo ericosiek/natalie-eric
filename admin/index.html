@@ -435,7 +435,11 @@ function renderCards(){
 function renderGuests(){
   const list = matchingParties();
 
+  const mixed = (D.mixed||[]).map(id => D.parties.find(p => p.party === id)).filter(Boolean);
   $('#p-guests').innerHTML = `
+    ${mixed.length ? `<div class="notice" id="mixed" style="margin:0 0 1.4rem"><strong>Check before you send:</strong>
+      the saved name doesn't match the guests in ${mixed.map(p => h(p.party)+' ('+h(p.name)+')').join(', ')}.
+      If you pasted a new list over an old one, old emails and replies may still be attached. If the name is right, ignore this.</div>` : ''}
     <div class="stat"></div>
     <p class="a-note" id="tally" style="margin:-.4rem 0 1.2rem;line-height:1.9"></p>
     <div class="a-bar">
@@ -452,7 +456,8 @@ function renderGuests(){
     <p class="a-note" style="margin:-.7rem 0 1.4rem;line-height:1.8">
       Everything here saves itself a moment after you stop typing &mdash; there is no Save button to forget.
       You can also type rows straight into the Guests tab of the sheet; hit <b>Reload from sheet</b> and
-      they appear here with their links already made.
+      they appear here with their links already made. To replace the whole list, first use
+      <b>Wedding &rsaquo; Start a fresh guest list</b> in the sheet&rsquo;s own menu.
     </p>
     <div id="cards">${list.map(partyCard).join('') || '<p class="a-note">No parties yet. Add one to get started.</p>'}</div>`;
 

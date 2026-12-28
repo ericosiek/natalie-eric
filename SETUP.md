@@ -121,7 +121,7 @@ which is deliberate: one person can RSVP for the household, and nobody needs a p
 means the links are worth sending directly to each party rather than posting anywhere public.
 
 Guests who lose the link are not stuck — the RSVP section lets them search their last name, and
-they pick their household from the results. Part of a name is enough (two letters or more);
+they pick their household from the results. Part of a name is enough (two letters or more), with or without a title;
 accents, hyphens and apostrophes do not matter. It only ever finds parties whose RSVP is **open**.
 
 Anyone who knows, or guesses, a guest's name can therefore open that household's RSVP. Every change is in
@@ -137,6 +137,11 @@ as the party number, first name and last name; everything else can wait.
 Then open the portal and press **Reload from sheet**. Anything missing is filled in for you:
 guest IDs, party rows for any party number that didn't have one, party names, the party's email
 addresses, link codes and invite links. A party number typed as `7` becomes `0007`.
+
+**Replacing the whole list?** Don't paste over the old one: old replies, email addresses and
+"already invited" marks would stay attached to the new names. In the sheet, choose
+**Wedding → Start a fresh guest list…** first. It saves a backup copy of both tabs, then empties them.
+Paste with *Paste special → Values only*, then press **Reload from sheet** in the portal.
 
 **Do not insert, delete or drag columns** in the Guests or Parties tabs. If they move, the site stops
 saving rather than file answers in the wrong place.
