@@ -561,22 +561,6 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:var(--rose);ba
 .sum-row.note .what{max-width:70%}
 
 /* ============================================================
-   REGISTRY
-   ============================================================ */
-.gift-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:1.1rem;margin-top:2rem}
-.gift{
-  background:var(--surface);border:1px solid var(--line);padding:2rem 1.5rem;text-align:center;
-  display:flex;flex-direction:column;gap:.55rem;transition:all .35s var(--ease);box-shadow:var(--shadow);
-}
-@media (hover:hover){.gift:hover{transform:translateY(-3px);box-shadow:var(--shadow-lg);border-color:var(--champagne-soft)}}
-.gift.feature{grid-column:1/-1;padding:clamp(2.2rem,5vw,3.2rem);background:linear-gradient(160deg,#FFFCFA,#F7EDE8)}
-.gift-amt{font-family:var(--serif);font-size:2rem;font-weight:300;color:var(--rose-deep);line-height:1}
-.gift.feature .gift-amt{font-size:clamp(2.2rem,6vw,3rem)}
-.gift-name{font-family:var(--sans);font-size:.66rem;letter-spacing:.2em;text-transform:uppercase;color:var(--ink)}
-.gift-desc{font-size:.98rem;color:var(--ink-soft);line-height:1.55;flex:1}
-.gift .btn{margin-top:.9rem}
-
-/* ============================================================
    FAQ
    ============================================================ */
 .faq{border-top:1px solid var(--line)}
@@ -629,58 +613,7 @@ footer{
 .reg-intro{max-width:640px;margin:0 auto;text-align:center}
 .reg-intro p{color:var(--ink-soft);font-size:1.08rem}
 
-.fund-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:1.1rem;margin:0 0 1.1rem}
-
-.tile{
-  background:var(--surface);border:1px solid var(--line);box-shadow:var(--shadow);
-  display:flex;flex-direction:column;overflow:hidden;
-  transition:border-color .35s var(--ease),box-shadow .35s var(--ease),transform .35s var(--ease);
-}
-@media (hover:hover){
-  .tile:hover{border-color:var(--champagne-soft);box-shadow:var(--shadow-lg);transform:translateY(-3px)}
-}
-.tile-art{
-  aspect-ratio:4/3;width:100%;display:flex;align-items:center;justify-content:center;
-  background:linear-gradient(160deg,#FDF9F6,#F3E6DF);border-bottom:1px solid var(--line-soft);
-}
-.tile-art svg{width:60%;max-width:170px;height:auto;display:block}
-.tile-body{padding:1.35rem 1.35rem 1.5rem;display:flex;flex-direction:column;gap:.45rem;flex:1;text-align:center}
-.tile-name{font-family:var(--serif);font-size:1.32rem;font-weight:400;line-height:1.25;color:var(--ink)}
-.tile-amt{
-  font-family:var(--sans);font-size:.66rem;letter-spacing:.24em;text-transform:uppercase;
-  color:var(--rose-deep);
-}
-.tile-note{font-size:.98rem;color:var(--ink-soft);line-height:1.55;flex:1}
-.tile .btn{margin-top:.9rem}
-
-.fund .tile-art{aspect-ratio:16/8;background:linear-gradient(160deg,#FCF6F2,#EFDDD4)}
-.fund .tile-name{font-size:1.75rem}
-@media (min-width:760px){
-  .fund{flex-direction:row}
-  .fund .tile-art{width:40%;flex:none;aspect-ratio:auto;border-bottom:0;border-right:1px solid var(--line-soft)}
-  .fund .tile-art svg{max-width:190px}
-  .fund .tile-body{text-align:left;justify-content:center;padding:2.6rem 2.8rem;gap:.55rem}
-  .fund .tile-note{flex:none;max-width:46ch}
-  .fund .btn{align-self:flex-start;margin-top:1.3rem}
-}
-
-.gift-tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(232px,1fr));gap:1.1rem}
-
-/* thank-you dialog after checkout */
-.dlg{
-  position:fixed;inset:0;z-index:950;display:flex;align-items:center;justify-content:center;
-  padding:1.25rem;background:rgba(58,46,43,.42);
-  -webkit-backdrop-filter:blur(3px);backdrop-filter:blur(3px);
-  animation:fadeIn .4s var(--ease) both;
-}
-@keyframes fadeIn{from{opacity:0}to{opacity:1}}
-.dlg-card{
-  background:var(--surface);border:1px solid rgba(198,169,122,.5);box-shadow:var(--shadow-lg);
-  padding:clamp(2rem,6vw,3rem);max-width:460px;width:100%;text-align:center;position:relative;
-  animation:riseIn .6s var(--ease) both;
-}
-.dlg-card::after{content:"";position:absolute;inset:9px;border:1px solid rgba(198,169,122,.3);pointer-events:none}
-.dlg-card p{color:var(--ink-soft);margin:1rem 0 1.6rem}
+.fund-art{display:block;width:104px;height:auto;margin:2.6rem auto 0}
 
 .back-home{
   display:inline-flex;align-items:center;gap:.55rem;font-family:var(--sans);font-size:.64rem;
