@@ -315,6 +315,12 @@ function normName(v){
     .replace(/[\s,_\-\u2010-\u2015]+/g,' ').trim();
 }
 
+/* The same name without a title in front: "mr david wong" -> "david wong".
+   A title on its own is left alone. */
+function dropTitles(n){
+  return n.replace(/^(?:(?:mr|mrs|ms|miss|mx|dr|prof|rev|and|&) )+(?=\S)/, '');
+}
+
 /* What to call a household nobody has named: "Mary & David Wong", or
    "Dixie Wong & Shawn Yu" when the surnames differ. */
 function householdName(guests){
@@ -544,10 +550,12 @@ function scheduleState(){
 
 function findParties(q){
   /* Partial names work on purpose, from two letters: the start of a first or
-     last name, or any part of the full name. */
+     last name, or any part of the full name. A title in front, or the last
+     name written first, makes no difference. */
   assertColumns();
-  var needle = normName(q);
-  if(needle.length < 2) return {ok:true, matches:[]};
+  var asked = normName(q), bare = dropTitles(asked);
+  var needles = (bare === asked ? [asked] : [asked, bare]).filter(function(n){ return n.length >= 2; });
+  if(!needles.length) return {ok:true, matches:[]};
 
   var guests  = rows(SH.GUESTS);
   var parties = rows(SH.PARTIES);
@@ -567,17 +575,23 @@ function findParties(q){
     var last  = normName(g[G.LAST]);
     var first = normName(g[G.FIRST]);
     var full  = (first + ' ' + last).trim();
+    var back  = (last + ' ' + first).trim();
     if(!full) return;
-    var tight = needle.replace(/ /g,'');
-    /* "berg" finds "van der Berg" and "garcia" finds "García-López" */
-    var part = needle.length > 2 && (' '+last+' ').indexOf(' '+needle+' ') !== -1;
     var id = pad(g[G.PARTY]);
-    if(part || tight === last.replace(/ /g,'') || tight === full.replace(/ /g,'')){
-      hit[id] = 2;
-    } else if(last.indexOf(needle) === 0 || first.indexOf(needle) === 0 ||
-              full.indexOf(needle) !== -1 || last.replace(/ /g,'').indexOf(tight) === 0){
-      hit[id] = hit[id] || 1;
-    }
+    var squash = function(x){ return x.replace(/ /g,''); };
+    needles.forEach(function(needle){
+      var tight = squash(needle);
+      /* "berg" finds "van der Berg" and "garcia" finds "García-López" */
+      var part = needle.length > 2 && (' '+last+' ').indexOf(' '+needle+' ') !== -1;
+      if(part || tight === squash(last) || tight === squash(first) ||
+         tight === squash(full) || tight === squash(back)){
+        hit[id] = 2;
+      } else if(last.indexOf(needle) === 0 || first.indexOf(needle) === 0 ||
+                full.indexOf(needle) !== -1 || back.indexOf(needle) === 0 ||
+                squash(last).indexOf(tight) === 0){
+        hit[id] = hit[id] || 1;
+      }
+    });
   });
 
   /* whole-name matches first, so the limit below never hides one behind partials */
@@ -593,7 +607,8 @@ function findParties(q){
       members: members[id] || []
     });
   });
-  return {ok:true, matches: exact.concat(partial).slice(0, 12)};
+  var all = exact.concat(partial);
+  return {ok:true, matches: all.slice(0, 12), more: all.length > 12};
 }
 
 /* ==========================================================================
@@ -840,6 +855,10 @@ function adoptSheetEdits(){
 
   /* --- guests: fill in ids, remember which parties are referenced --- */
   var gs = sheet(SH.GUESTS), gv = rows(SH.GUESTS), referenced = {}, gids = {}, home = {};
+  var known = {}, taken = {}, setParty = {}, setGid = {};
+  rows(SH.PARTIES).forEach(function(r){ var k = pad(r[P.PARTY]); if(k) known[k] = taken[k] = true; });
+  gv.forEach(function(r){ var k = pad(r[G.PARTY]); if(k) taken[k] = true; });
+  var nextFree = 1;
   for(var i=0;i<gv.length;i++){
     var r = gv[i], row = i+2;
     var name = (String(r[G.FIRST]||'').trim()+' '+String(r[G.LAST]||'').trim()).trim();
@@ -848,12 +867,11 @@ function adoptSheetEdits(){
     var party = pad(r[G.PARTY]);
     if(!party){
       /* a guest typed with no party number gets one of their own */
-      party = nextPartyId(referenced);
-      gs.getRange(row, G.PARTY+1).setNumberFormat('@').setValue(party);
-      wrote = true;
+      do { party = ('0000' + nextFree++).slice(-4); } while(taken[party]);
+      taken[party] = true;
+      setParty[row] = party;
     } else if(String(r[G.PARTY]) !== party){
-      gs.getRange(row, G.PARTY+1).setNumberFormat('@').setValue(party);   /* 1 -> 0001 */
-      wrote = true;
+      setParty[row] = party;                                              /* 1 -> 0001 */
     }
     referenced[party] = true;
     (home[party] = home[party] || []).push(r);
@@ -861,18 +879,16 @@ function adoptSheetEdits(){
     /* a row copied and pasted brings its id along; two guests must not share one */
     var gid = String(r[G.GID]||'').trim(), dupe = gid && gids['#'+gid];
     gids['#'+gid] = true;
-    if(!gid || dupe){
-      gs.getRange(row, G.GID+1).setNumberFormat('@')
-        .setValue('g-' + party + '-' + Utilities.getUuid().slice(0,6));
-      wrote = true;
-    }
+    if(!gid || dupe) setGid[row] = 'g-' + party + '-' + Utilities.getUuid().slice(0,6);
   }
+  if(writeCells(gs, G.PARTY+1, setParty)) wrote = true;
+  if(writeCells(gs, G.GID+1, setGid)) wrote = true;
 
   /* a guest can name a party that has no row yet; make it first, so it is
      finished off below along with the rest */
-  var known = {};
-  rows(SH.PARTIES).forEach(function(r){ known[pad(r[P.PARTY])] = true; });
-  for(var key in referenced){ if(!known[key]){ ensureParty(key); wrote = true; } }
+  var fresh = [];
+  for(var key in referenced){ if(!known[key]) fresh.push(key); }
+  if(fresh.length){ addParties(fresh, home); wrote = true; }
 
   /* --- parties: finish the incomplete ones --- */
   var ps = sheet(SH.PARTIES), pv = rows(SH.PARTIES), used = {};
@@ -892,10 +908,9 @@ function adoptSheetEdits(){
       wrote = true;
     }
     if(!String(pr[P.EMAILS]||'').trim()){
-      var mails = (home[pid] || []).map(function(g){ return String(g[G.EMAIL]||'').trim(); })
-                    .filter(function(e, i, a){ return validEmail(e) && a.indexOf(e) === i; });
-      if(mails.length){
-        ps.getRange(prow, P.EMAILS+1).setNumberFormat('@').setValue(mails.join(', '));
+      var mails = guestEmails(home[pid]);
+      if(mails){
+        ps.getRange(prow, P.EMAILS+1).setNumberFormat('@').setValue(mails);
         wrote = true;
       }
     }
@@ -923,6 +938,144 @@ function adoptSheetEdits(){
 
   if(wrote){ SpreadsheetApp.flush(); refreshPartyMetrics(); }
   return wrote;
+}
+
+/* Writes a column's changed cells, {row: text}, a run of neighbours at a time.
+   A long pasted list would otherwise be a round trip per guest. Cells that are
+   not changing are never touched. */
+function writeCells(s, col, cells){
+  var at = Object.keys(cells).map(Number).sort(function(a,b){ return a - b; });
+  for(var i=0;i<at.length;){
+    var j = i;
+    while(j + 1 < at.length && at[j+1] === at[j] + 1) j++;
+    s.getRange(at[i], col, j-i+1, 1).setNumberFormat('@')
+     .setValues(at.slice(i, j+1).map(function(r){ return [cells[r]]; }));
+    i = j + 1;
+  }
+  return at.length > 0;
+}
+
+/* New households for a pasted list, finished and written in one go: named,
+   closed, each with its own link. Goes below everything already there. */
+function addParties(ids, home){
+  var s = sheet(SH.PARTIES), v = rows(SH.PARTIES), used = {}, last = 1;
+  v.forEach(function(r, i){
+    if(r[P.TOKEN]) used[String(r[P.TOKEN])] = true;
+    if(r.some(function(x){ return x !== '' && x !== null && x !== false; })) last = i + 2;
+  });
+  var main = [], mails = [];
+  ids.forEach(function(id){
+    var t; do { t = newToken(); } while(used[t]);
+    used[t] = true;
+    main.push([id, partyLabel('', id, home[id] || []), false, t, siteUrl() + '/?i=' + t, 1]);
+    mails.push([guestEmails(home[id])]);
+  });
+  var row = last + 1, n = ids.length;
+  needRow(s, row + n - 1);
+  s.getRange(row, P.PARTY+1, n, 2).setNumberFormat('@');
+  s.getRange(row, P.TOKEN+1, n, 2).setNumberFormat('@');
+  s.getRange(row, P.OPEN+1, n, 1).insertCheckboxes();
+  s.getRange(row, 1, n, 6).setValues(main);               /* closed until invited */
+  s.getRange(row, P.EMAILS+1, n, 1).setNumberFormat('@').setValues(mails);
+}
+function guestEmails(list){
+  return (list || []).map(function(g){ return String(g[G.EMAIL]||'').trim(); })
+    .filter(function(e, i, a){ return validEmail(e) && a.indexOf(e) === i; }).join(', ');
+}
+
+/* ==========================================================================
+   STARTING THE GUEST LIST AFRESH  (Wedding menu, in the sheet itself)
+   Pasting a new list over an old one leaves the old replies, addresses and
+   "already invited" marks attached to the wrong people. This copies both tabs
+   first, checks the copies, and only then empties them. Nothing else changes.
+   ========================================================================== */
+function startFreshList(){
+  var ui = SpreadsheetApp.getUi();
+  assertColumns();
+  var gs = rows(SH.GUESTS).filter(plainName), ps = rows(SH.PARTIES).filter(function(r){ return pad(r[P.PARTY]); });
+  var replies = gs.filter(function(g){ return normAttend(g[G.ATTENDING]); }).length;
+  var sent = ps.filter(function(r){ return r[P.SENT]; }).length;
+  var count = function(n, one, many){ return n + ' ' + (n === 1 ? one : many); };
+
+  var ask = ui.prompt('Start a fresh guest list',
+    'This empties the Guests and Parties tabs so you can paste in a new list. A backup copy of both tabs is made first.\n\n' +
+    'Right now there are ' + count(gs.length, 'guest', 'guests') + ' in ' + count(ps.length, 'party', 'parties') +
+    ', with ' + count(replies, 'reply', 'replies') + ' and ' + count(sent, 'invitation sent', 'invitations sent') + '.\n\n' +
+    (sent ? 'CAREFUL: links in invitations already sent will stop working.\n\n' : '') +
+    'Type CLEAR to go ahead.', ui.ButtonSet.OK_CANCEL);
+  if(ask.getSelectedButton() !== ui.Button.OK || String(ask.getResponseText()||'').trim().toUpperCase() !== 'CLEAR'){
+    ui.alert('Nothing was changed.');
+    return;
+  }
+
+  var lock = LockService.getScriptLock(), names;
+  if(!lock.tryLock(25000)){
+    ui.alert('Someone is saving a reply right now, so nothing was changed. Please try again in a minute.');
+    return;
+  }
+  try{
+    names = backUpAndClear();
+  } finally {
+    lock.releaseLock();
+  }
+  ui.alert('Ready for your list',
+    'The old list is saved in the tabs "' + names.join('" and "') + '".\n\n' +
+    'Now paste your guests into the Guests tab from row 2: party number, prefix, first name, last name, email, phone. ' +
+    'Everyone in a household shares a party number. Use Paste special > Values only.\n\n' +
+    'Then open the admin portal and press Reload from sheet.', ui.ButtonSet.OK);
+}
+
+function backUpAndClear(){
+  var stamp = Utilities.formatDate(new Date(), 'America/Vancouver', 'yyyy-MM-dd HH.mm.ss');
+  var tabs = [[SH.GUESTS, GUEST_COLS], [SH.PARTIES, PARTY_COLS]], names = [];
+
+  tabs.forEach(function(t){
+    var s = sheet(t[0]), n = s.getLastRow() - 1, name = t[0] + ' backup ' + stamp;
+    var copy = s.copyTo(ss()).setName(name);
+    /* the counts are live formulas; keep the numbers they show today */
+    if(n > 0 && t[0] === SH.PARTIES)
+      copy.getRange(2, P.INVITED+1, n, 3).setValues(s.getRange(2, P.INVITED+1, n, 3).getValues());
+    names.push(name);
+  });
+  SpreadsheetApp.flush();
+  tabs.forEach(function(t, i){
+    var read = function(tab){
+      var n = sheet(t[0]).getLastRow() - 1;
+      return n > 0 ? JSON.stringify(sheet(tab).getRange(2, 1, n, t[1]).getValues()) : '';
+    };
+    if(read(t[0]) !== read(names[i])) throw new Error('The backup did not match, so nothing was cleared.');
+  });
+
+  var g = sheet(SH.GUESTS), p = sheet(SH.PARTIES);
+  p.getRange(2, P.OPEN+1, p.getMaxRows()-1, 1).removeCheckboxes();
+  p.getRange(2, 1, p.getMaxRows()-1, PARTY_COLS).clearContent();
+  g.getRange(2, 1, g.getMaxRows()-1, GUEST_COLS).clearContent();
+  /* text, so "0012" keeps its zeros and "+1 604" is not taken for a sum */
+  g.getRange(2, 1, g.getMaxRows()-1, G.PHONE+1).setNumberFormat('@');
+  logChange('', '', 'Guest list', 'cleared', 'backup: ' + names[0], 'admin');
+  SpreadsheetApp.flush();
+  return names;
+}
+
+/* Households whose saved name does not fit the people now in them, which is
+   what pasting over an old list looks like. Only ever a warning: a name
+   somebody chose on purpose may look the same. */
+function mixedParties(guests, parties){
+  var skip = /^(the|and|&|family|families|household|party|guest|guests|plus|one|of|mr|mrs|ms|miss|mx|dr|prof|rev)$/;
+  var words = function(x){ return normName(x).split(' ').filter(function(w){ return w && !skip.test(w); }); };
+  return parties.filter(function(p){
+    if(!p.name || /^party \d+$/i.test(p.name)) return false;
+    var mine = guests.filter(function(g){ return g.party === p.party && (g.first || g.last); });
+    if(!mine.length) return false;
+    var firsts = {}, lasts = {};
+    mine.forEach(function(g){
+      words(g.first).forEach(function(w){ firsts['#'+w] = true; });
+      words(g.last).forEach(function(w){ lasts['#'+w] = lasts['#'+w+'s'] = lasts['#'+w+'es'] = true; });
+    });
+    var named = words(p.name);
+    return !named.some(function(w){ return firsts['#'+w]; }) &&
+            named.some(function(w){ return !lasts['#'+w]; });
+  }).map(function(p){ return p.party; });
 }
 
 function readLog(){
@@ -976,6 +1129,7 @@ function adminData(light){
     api:      2,        /* the portal checks this before it lets anyone edit */
     guests:   guests,
     parties:  parties,
+    mixed:    mixedParties(guests, parties),
     log:      log,      /* null when light; the Change log tab asks for it */
     schedule: rows(SH.SCHEDULE).map(function(r,i){
                 return { row:i+2, order:r[0], start:hhmm(r[1]), end:hhmm(r[2]),
@@ -1869,6 +2023,8 @@ function styleHeader(sh, cols){
 function onOpen(){
   SpreadsheetApp.getUi().createMenu('Wedding')
     .addItem('Open the admin portal','openAdmin')
+    .addSeparator()
+    .addItem('Start a fresh guest list…','startFreshList')
     .addSeparator()
     .addItem('Rebuild counts','refreshPartyMetrics')
     .addItem('Re-run setup','setup')

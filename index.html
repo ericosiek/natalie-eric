@@ -874,7 +874,8 @@ const RSVP = {
             '<button class="lk-hit" data-t="'+esc(m.code)+'">'+
               '<span class="lk-label">'+esc(m.invitee||m.label)+'</span>'+
               (m.invitee ? '' : '<span class="lk-names">'+esc((m.members||[]).join(", "))+'</span>')+
-            '</button>').join("");
+            '</button>').join("") +
+          (r.more ? '<p class="lk-hint">There are more matches than we can show. Not here? Type more of your name.</p>' : '');
         $$("#lkOut button").forEach(b=> b.addEventListener("click", ()=>{
           this.token = b.dataset.t;
           try{ sessionStorage.setItem("ne_token", this.token); }catch(e){}
