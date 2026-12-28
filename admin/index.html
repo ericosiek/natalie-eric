@@ -372,7 +372,7 @@ function matchingParties(){
   if(!q) return list;
   return list.filter(p =>
     p.party.includes(q) || p.name.toLowerCase().includes(q) ||
-    partyGuests(p.party).some(g => (g.first+' '+g.last).toLowerCase().includes(q) ||
+    partyGuests(p.party).some(g => ((g.prefix||'')+' '+g.first+' '+g.last).toLowerCase().includes(q) ||
                                    (g.email||'').toLowerCase().includes(q)));
 }
 
@@ -458,6 +458,7 @@ const SCOPES = ['Wedding Ceremony & Reception',
 function guestRow(g){
   return `
     <tr data-row="${g.row}">
+      <td><input type="text" data-g="prefix" value="${h(g.prefix)}" list="prefixes" placeholder="Mr."></td>
       <td><input type="text" data-g="first" value="${h(g.first)}"></td>
       <td><input type="text" data-g="last" value="${h(g.last)}"></td>
       <td><input type="email" data-g="email" value="${h(g.email)}"></td>
@@ -517,10 +518,10 @@ function partyCard(p){
 
       <div class="a-scroll">
       <table class="a-t">
-        <colgroup><col style="width:10%"><col style="width:10%"><col style="width:14%">
-          <col style="width:11%"><col style="width:9%"><col style="width:12%">
-          <col style="width:15%"><col style="width:12%"><col style="width:6%"><col style="width:3%"></colgroup>
-        <thead><tr><th>First</th><th>Last</th><th>Email</th><th>Phone</th>
+        <colgroup><col style="width:6%"><col style="width:9%"><col style="width:9%"><col style="width:13%">
+          <col style="width:11%"><col style="width:9%"><col style="width:11%">
+          <col style="width:13%"><col style="width:10%"><col style="width:6%"><col style="width:3%"></colgroup>
+        <thead><tr><th>Prefix</th><th>First</th><th>Last</th><th>Email</th><th>Phone</th>
           <th>RSVP</th><th>Meal</th><th>Coming to</th><th>Dietary</th><th>Party</th><th></th></tr></thead>
         <tbody>${gs.map(guestRow).join('')}</tbody>
       </table>
@@ -602,7 +603,7 @@ function wireCards(){
       const row = Number(tr.dataset.row);
       const read = () => {
         const g = k => tr.querySelector('[data-g="'+k+'"]').value;
-        return { row, party: g('party'), first: g('first'), last: g('last'),
+        return { row, party: g('party'), prefix: g('prefix'), first: g('first'), last: g('last'),
                  email: g('email'), phone: g('phone'), attending: g('attending'),
                  meal: g('meal'), scope: g('scope'), diet: g('diet') };
       };
@@ -757,7 +758,7 @@ function renderEmail(){
           <div class="field"><label class="lab" for="body">Message</label>
             <textarea id="body" style="min-height:300px">${h(window.__body)}</textarea></div>
           <p class="a-note" style="margin:-.6rem 0 1.2rem;line-height:1.9">
-            <b>{{names}}</b> first names in the party &middot; <b>{{name}}</b> party name &middot;
+            <b>{{names}}</b> everyone in the party, with prefixes &middot; <b>{{name}}</b> party name &middot;
             <b>{{link}}</b> their own RSVP link &middot; <b>{{deadline}}</b> their deadline<br>
             Put <b>[[Open Invitation]]</b> on its own line for a button that links to their party.
           </p>
@@ -1073,5 +1074,6 @@ $('#u').addEventListener('keydown', e => { if(e.key === 'Enter') $('#pw').focus(
 $('#signout').onclick = signOut;
 if(TOKEN) boot();
 </script>
+<datalist id="prefixes"><option>Mr.</option><option>Mrs.</option><option>Ms.</option><option>Miss</option><option>Mx.</option><option>Dr.</option><option>Rabbi</option></datalist>
 </body>
 </html>
