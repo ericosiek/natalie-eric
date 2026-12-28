@@ -781,7 +781,10 @@ const RSVP = {
 
   showLabel(label){
     const g = $("#inviteGreet");
-    if(g && label) g.innerHTML = "request the pleasure of the company of<br><b style=\"font-style:normal\">"+esc(label)+"</b>";
+    /* lines break between guests, never in the middle of one's name */
+    const who = esc(label||"").split(/(, | and )/).map((x,i)=>
+      i%2 || x.length>28 ? x : x.replace(/ /g,"&nbsp;")).join("");
+    if(g && label) g.innerHTML = "request the pleasure of the company of<br><b style=\"font-style:normal\">"+who+"</b>";
   },
 
   /* A party only loads from a link the guest actually opened, or from a
@@ -831,9 +834,12 @@ const RSVP = {
   },
 
   applyPersonalisation(){
-    if(this.party && this.party.label){
-      this.showLabel(this.party.label);
-      try{ sessionStorage.setItem("ne_label_" + this.token, this.party.label); }catch(e){}
+    /* guests by name, with their prefixes, when they have them; the party
+       name otherwise */
+    const who = this.party && (this.party.invitee || this.party.label);
+    if(who){
+      this.showLabel(who);
+      try{ sessionStorage.setItem("ne_label_" + this.token, who); }catch(e){}
     }
     const lede = $("#rsvpLede");
     if(lede) lede.innerHTML = deadlineSentence();
@@ -868,8 +874,8 @@ const RSVP = {
           '. Choose the one you belong to.</p>' +
           r.matches.map(m=>
             '<button class="lk-hit" data-t="'+esc(m.code)+'">'+
-              '<span class="lk-label">'+esc(m.label)+'</span>'+
-              '<span class="lk-names">'+esc((m.members||[]).join(", "))+'</span>'+
+              '<span class="lk-label">'+esc(m.invitee||m.label)+'</span>'+
+              (m.invitee ? '' : '<span class="lk-names">'+esc((m.members||[]).join(", "))+'</span>')+
             '</button>').join("");
         $$("#lkOut button").forEach(b=> b.addEventListener("click", ()=>{
           this.token = b.dataset.t;
@@ -930,7 +936,7 @@ const RSVP = {
     this.panel.innerHTML =
       (p.responded
         ? '<div class="notice ok"><strong>You’ve already replied, thank you.</strong></div>'
-        : '<div class="notice">Replying for <strong>'+esc(p.label||"your party")+'</strong>. '+
+        : '<div class="notice">Replying for <strong>'+esc(p.invitee||p.label||"your party")+'</strong>. '+
           'You can answer for everyone in your party below.</div>')+
       '<form id="rsvpForm" novalidate>'+
         p.guests.map((g,i)=>`
@@ -1130,7 +1136,7 @@ const RSVP = {
   notYouHtml(){
     const p = this.party;
     if(!p) return "";
-    return '<p class="lk-back">Not <b>'+esc(p.label||"this party")+'</b>? '+
+    return '<p class="lk-back">Not <b>'+esc(p.invitee||p.label||"this party")+'</b>? '+
            '<button type="button" class="linkish" id="notYou">Search for your name again</button></p>';
   },
   wireNotYou(){

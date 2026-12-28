@@ -25,12 +25,32 @@ var SH = {
 };
 
 /* column indexes, zero based */
-var G = { PARTY:0, FIRST:1, LAST:2, EMAIL:3, PHONE:4, ATTENDING:5, MEAL:6,
-          SCOPE:7, DIET:8, UPDATED:9, GID:10, NOTES:11 };
+var G = { PARTY:0, PREFIX:1, FIRST:2, LAST:3, EMAIL:4, PHONE:5, ATTENDING:6,
+          MEAL:7, SCOPE:8, DIET:9, UPDATED:10, GID:11, NOTES:12 };
 var P = { PARTY:0, NAME:1, OPEN:2, TOKEN:3, LINK:4, WAVE:5, DEADLINE:6,
           INVITED:7, REPLIED:8, ATTENDING:9, EMAILS:10, NOTE:11, LASTREPLY:12,
           SENT:13, REMINDED:14, THANKED:15, OPENED:16, ADMIN:17 };
-var GUEST_COLS = 12, PARTY_COLS = 18;
+var GUEST_COLS = 13, PARTY_COLS = 18;
+
+/* How a guest is written out. The prefix (Mr., Mrs., Dr.) is optional and is
+   never enough by itself: a row with a prefix and no name is still unnamed. */
+function plainName(g){
+  return (String(g[G.FIRST]||'').trim()+' '+String(g[G.LAST]||'').trim()).trim();
+}
+function guestName(g){
+  var name = plainName(g);
+  return name ? (String(g[G.PREFIX]||'').trim()+' '+name).trim() : '';
+}
+function joinNames(list){
+  return list.length <= 1 ? (list[0] || '')
+       : list.slice(0,-1).join(', ') + ' and ' + list[list.length-1];
+}
+/* A party written out formally, "Mrs. Mary Wong and Mr. David Wong", or blank
+   when nobody in it has a prefix, so callers can fall back to what they had. */
+function formalNames(guests){
+  var any = guests.some(function(g){ return String(g[G.PREFIX]||'').trim() && plainName(g); });
+  return any ? joinNames(guests.map(guestName).filter(String)) : '';
+}
 
 /* Which parts of the day a guest is coming to. The first is the usual answer,
    so it is what a blank falls back to. */
@@ -86,7 +106,7 @@ function doPost(e){
     if(!validSession(b.token))    return json({ok:false, error:'Your session expired. Please sign in again.', reauth:true});
 
     switch(a){
-      case 'admin.data':        adoptSheetEdits(); return json({ok:true, data:adminData(b.light)});
+      case 'admin.data':        ensureSchema(); adoptSheetEdits(); return json({ok:true, data:adminData(b.light)});
       case 'admin.log':         return json({ok:true, log:readLog()});
       case 'admin.saveGuest':   return json(adminSaveGuest(b));
       case 'admin.deleteGuest': return json(adminDeleteGuest(b));
@@ -438,13 +458,14 @@ function findParties(q){
   var guests  = rows(SH.GUESTS);
   var parties = rows(SH.PARTIES);
 
-  var members = {};
+  var members = {}, inParty = {};
   guests.forEach(function(g){
     var id = pad(g[G.PARTY]);
     if(!id) return;
-    var name = (String(g[G.FIRST]||'').trim()+' '+String(g[G.LAST]||'').trim()).trim();
+    var name = guestName(g);
     if(!name) return;
     (members[id] = members[id] || []).push(name);
+    (inParty[id] = inParty[id] || []).push(g);
   });
 
   var hit = {};
@@ -465,6 +486,7 @@ function findParties(q){
     out.push({
       code:    String(r[P.TOKEN]),
       label:   String(r[P.NAME] || ('Party '+id)),
+      invitee: formalNames(inParty[id] || []),
       members: members[id] || []
     });
   });
@@ -491,7 +513,7 @@ function buildParty(row){
   var list = [];
   guests.forEach(function(g, i){
     if(pad(g[G.PARTY]) !== id) return;
-    var name = (String(g[G.FIRST]||'').trim()+' '+String(g[G.LAST]||'').trim()).trim();
+    var name = guestName(g);
     if(!name) return;
     list.push({
       id:        String(g[G.GID] || ('r'+(i+2))),
@@ -507,6 +529,7 @@ function buildParty(row){
     code:      String(pv[P.TOKEN] || ''),
     partyId:   id,
     label:     String(pv[P.NAME] || ('Party '+id)),
+    invitee:   formalNames(guests.filter(function(g){ return pad(g[G.PARTY]) === id; })),
     open:      isTrue(pv[P.OPEN]),
     deadline:  ymd(pv[P.DEADLINE]),
     responded: list.some(function(g){ return g.attending === 'yes' || g.attending === 'no'; }),
@@ -776,7 +799,7 @@ function nextPartyId(extra){
 function adminData(light){
   ensureSchema();
   var guests = rows(SH.GUESTS).map(function(r, i){
-    return { row:i+2, party:pad(r[G.PARTY]), first:String(r[G.FIRST]||''),
+    return { row:i+2, party:pad(r[G.PARTY]), prefix:String(r[G.PREFIX]||''), first:String(r[G.FIRST]||''),
              last:String(r[G.LAST]||''), email:String(r[G.EMAIL]||''),
              phone:String(r[G.PHONE]||''), attending:normAttend(r[G.ATTENDING]),
              meal:String(r[G.MEAL]||''), scope:normScope(r[G.SCOPE]), diet:String(r[G.DIET]||''),
@@ -856,11 +879,14 @@ function writeGuest(g, knownParties){
     if(!g.id) g.id = 'g-' + party + '-' + Utilities.getUuid().slice(0,6);
   } else {
     var cur = s.getRange(row,1,1,GUEST_COLS).getValues()[0];
-    before = { party:pad(cur[G.PARTY]), first:String(cur[G.FIRST]||''), last:String(cur[G.LAST]||''),
+    before = { party:pad(cur[G.PARTY]), prefix:String(cur[G.PREFIX]||''), first:String(cur[G.FIRST]||''), last:String(cur[G.LAST]||''),
                email:String(cur[G.EMAIL]||''), phone:String(cur[G.PHONE]||''),
                attending:normAttend(cur[G.ATTENDING]), meal:String(cur[G.MEAL]||''),
                scope:normScope(cur[G.SCOPE]), diet:String(cur[G.DIET]||'') };
     keepStamp = cur[G.UPDATED] || '';
+    /* an admin page left open from before prefixes existed does not send one;
+       that must not read as "clear it" */
+    if(g.prefix === undefined) g.prefix = before.prefix;
     if(!g.id) g.id = String(cur[G.GID] || ('g-'+party+'-'+Utilities.getUuid().slice(0,6)));
   }
 
@@ -873,7 +899,7 @@ function writeGuest(g, knownParties){
   s.getRange(row,1,1,G.UPDATED).setNumberFormat('@');
   s.getRange(row,G.GID+1,1,2).setNumberFormat('@');
   s.getRange(row,1,1,GUEST_COLS).setValues([[
-    party, String(g.first||'').trim(), String(g.last||'').trim(),
+    party, String(g.prefix||'').trim(), String(g.first||'').trim(), String(g.last||'').trim(),
     String(g.email||'').trim(), String(g.phone||'').trim(),
     attending, String(g.meal||''), normScope(g.scope), String(g.diet||''),
     changedReply ? new Date() : keepStamp,
@@ -891,6 +917,7 @@ function writeGuest(g, knownParties){
     if(before.diet  !== String(g.diet||''))  logChange(party, name, 'Dietary notes', before.diet || '(none)', String(g.diet||'') || '(none)', 'admin');
     if(before.email !== String(g.email||'').trim()) logChange(party, name, 'Email', before.email || '(none)', String(g.email||'') || '(none)', 'admin');
     if(before.phone !== String(g.phone||'').trim()) logChange(party, name, 'Phone', before.phone || '(none)', String(g.phone||'') || '(none)', 'admin');
+    if(before.prefix !== String(g.prefix||'').trim()) logChange(party, name, 'Prefix', before.prefix || '(none)', String(g.prefix||'').trim() || '(none)', 'admin');
     var oldName = (before.first+' '+before.last).trim();
     if(oldName !== name) logChange(party, name, 'Name', oldName || '(blank)', name || '(blank)', 'admin');
   }
@@ -1061,8 +1088,8 @@ function refreshPartyMetrics(){
     if(!String(ids[i][0]).trim()){ out.push(['','','']); continue; }
     out.push([
       '=COUNTIF(' + SH.GUESTS + '!$A:$A,TEXT($A' + r + ',"0000"))',
-      '=COUNTIFS(' + SH.GUESTS + '!$A:$A,TEXT($A' + r + ',"0000"),' + SH.GUESTS + '!$F:$F,"<>")',
-      '=COUNTIFS(' + SH.GUESTS + '!$A:$A,TEXT($A' + r + ',"0000"),' + SH.GUESTS + '!$F:$F,"Yes")'
+      '=COUNTIFS(' + SH.GUESTS + '!$A:$A,TEXT($A' + r + ',"0000"),' + SH.GUESTS + '!$G:$G,"<>")',
+      '=COUNTIFS(' + SH.GUESTS + '!$A:$A,TEXT($A' + r + ',"0000"),' + SH.GUESTS + '!$G:$G,"Yes")'
     ]);
   }
   p.getRange(2, P.INVITED+1, n, 3).setFormulas(out);
@@ -1172,18 +1199,17 @@ function esc(s){
 function previewParty(partyId){
   var row = partyId ? partyRowById(partyId) : 0;
   if(row) return partyForMail(row);
-  return { partyId:'0000', label:'The Sample Family', names:'Alex and Sam',
+  return { partyId:'0000', label:'The Sample Family', names:'Mr. Alex Sample and Ms. Sam Sample',
            link: siteUrl() + '/?i=preview1', deadline:'' };
 }
 
 function partyForMail(row){
   var pv = sheet(SH.PARTIES).getRange(row,1,1,PARTY_COLS).getValues()[0];
   var id = pad(pv[P.PARTY]);
-  var firsts = rows(SH.GUESTS).filter(function(g){ return pad(g[G.PARTY]) === id; })
-                              .map(function(g){ return String(g[G.FIRST]||'').trim(); })
-                              .filter(String);
-  var names = firsts.length <= 1 ? (firsts[0] || '')
-            : firsts.slice(0,-1).join(', ') + ' and ' + firsts[firsts.length-1];
+  var guests = rows(SH.GUESTS).filter(function(g){ return pad(g[G.PARTY]) === id; });
+  /* with prefixes: "Mrs. Mary Wong and Mr. David Wong". Without: first names. */
+  var names = formalNames(guests) ||
+              joinNames(guests.map(function(g){ return String(g[G.FIRST]||'').trim(); }).filter(String));
   return {
     row: row, partyId: id,
     label: String(pv[P.NAME] || ('Party '+id)),
@@ -1355,16 +1381,17 @@ function setup(){
   var g = s.getSheetByName(SH.GUESTS) || s.insertSheet(SH.GUESTS, 0);
   /* Coming To arrived after the first guests did, so make room for it without
      disturbing what is already in the sheet. */
+  ensurePrefixColumn(g);
   insertColumnFor(g, 'Coming To', 'Meal');
-  var gHead = ['Party','First Name','Last Name','Email','Phone','Attending','Meal',
+  var gHead = ['Party','Prefix','First Name','Last Name','Email','Phone','Attending','Meal',
                'Coming To','Dietary Notes','Updated','Guest ID','Admin Notes'];
   if(g.getMaxColumns() < GUEST_COLS) g.insertColumnsAfter(g.getMaxColumns(), GUEST_COLS - g.getMaxColumns());
   g.getRange(1,1,1,GUEST_COLS).setValues([gHead]);
   g.getRange('A2:A').setNumberFormat('@');
   styleHeader(g, GUEST_COLS);
-  [70,120,120,220,150,90,150,230,200,150,150,200].forEach(function(w,i){ g.setColumnWidth(i+1, w); });
+  [70,80,120,120,220,150,90,150,230,200,150,150,200].forEach(function(w,i){ g.setColumnWidth(i+1, w); });
   g.setFrozenRows(1);
-  g.getRange('F2:F2000').setDataValidation(
+  g.getRange(2, G.ATTENDING+1, 1999, 1).setDataValidation(
     SpreadsheetApp.newDataValidation().requireValueInList(['Yes','No'], true).setAllowInvalid(true).build());
   g.getRange(2, G.SCOPE+1, 1999, 1).setDataValidation(
     SpreadsheetApp.newDataValidation().requireValueInList(SCOPES, true).setAllowInvalid(true).build());
@@ -1522,10 +1549,20 @@ function setup(){
 function ensureSchema(){
   try{
     var g = sheet(SH.GUESTS), p = sheet(SH.PARTIES);
+    ensurePrefixColumn(g);
     insertColumnFor(g, 'Coming To', 'Meal');
     insertColumnFor(p, 'Thank You Sent', 'Reminder Sent');
     insertColumnFor(p, 'Invite Opened', 'Thank You Sent');
   }catch(e){}
+}
+
+/* The prefix column was first added by hand with no heading, so a blank
+   heading in its place is named rather than given a second column. */
+function ensurePrefixColumn(g){
+  var h = g.getRange(1,1,1,3).getValues()[0].map(function(x){ return String(x).trim(); });
+  if(h[1] === 'Prefix') return;
+  if(h[1] === '' && h[2] === 'First Name') g.getRange(1,2).setValue('Prefix');
+  else insertColumnFor(g, 'Prefix', 'Party');
 }
 
 /* Adds a column that a later version of the site needs, in the right place,

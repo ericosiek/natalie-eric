@@ -21,7 +21,7 @@ A sign-in lasts 12 hours. Six wrong passwords in a row locks the door for 15 min
 
 ### Guests & parties
 Every household is a **party** with a four-digit number and its own private link.
-Open a party card to edit names, emails, phones, RSVP answers, meals and dietary notes,
+Open a party card to edit prefixes, names, emails, phones, RSVP answers, meals and dietary notes,
 or to move someone into a different party by typing a different number in their Party box.
 
 **Everything saves itself** a moment after you stop typing — there is no Save button. The label
@@ -44,7 +44,7 @@ New parties are created **closed**. Sending the invitation is what opens them.
 ### Email
 Pick a template (invitation, reminder, thank-you) or write your own. The tokens are:
 
-- `{{names}}` first names of the party
+- `{{names}}` everyone in the party with prefixes, e.g. "Mrs. Mary Wong and Mr. David Wong" (first names only if nobody has a prefix)
 - `{{name}}` party name
 - `{{link}}` their own RSVP link
 - `{{deadline}}` their deadline
